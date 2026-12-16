@@ -60,7 +60,7 @@ class WorkerThread(QThread):
                 self._stop_file.touch()
             except Exception:
                 pass
-            self.log.emit("\n正在立即停止下载并清理未完成文件...")
+            self.log.emit("\n正在立即停止下载并保留已下载进度...")
 
             def _force_kill_soon():
                 try:
@@ -360,26 +360,12 @@ class WorkerThread(QThread):
                 except Exception:
                     pass
 
-            # After completion, clean up any incomplete .part files if stopped
+            # Preserve .part and .part.meta files on stop for byte-level resume!
             if not self.output_dir:
                 self.output_dir = get_downloads_dir()
             p = Path(self.output_dir)
             if self._stopped_by_user:
-                cleaned = 0
-                scan_roots = {p}
-                dl_root = get_downloads_dir()
-                if dl_root:
-                    scan_roots.add(dl_root)
-                for root in scan_roots:
-                    if root.exists():
-                        for part_file in root.rglob("*.part"):
-                            try:
-                                part_file.unlink()
-                                cleaned += 1
-                            except OSError:
-                                pass
-                if cleaned:
-                    self.log.emit(f"已清理 {cleaned} 个未下载完成的临时文件 (.part)。")
+                self.log.emit("已保留未完成的 .part 断点文件，下次点击开始下载将接着续传。")
 
             if p.exists():
                 # Get list of files with full paths and sort by modification time, newest first

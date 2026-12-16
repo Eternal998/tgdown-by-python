@@ -425,7 +425,7 @@ class MainWindow(QMainWindow):
         """Stop the current download process immediately."""
         if self.worker_thread and self.worker_thread.isRunning():
             self.download_tab.stop_btn.setEnabled(False)
-            self.status_bar.showMessage("正在立即停止并清理未完成文件...")
+            self.status_bar.showMessage("正在立即停止并保留断点进度...")
             self.worker_thread.stop()
 
     def _start_conversion(self, files: list, output_dir: str, options: dict):
@@ -618,8 +618,8 @@ class MainWindow(QMainWindow):
 
         # Show completion message
         if was_stopped:
-            self.status_bar.showMessage("已停止下载（未完成临时文件已清理）", 5000)
-            self.log_viewer.append("\n已停止下载，已完成部分已保留，下次可直接续传。")
+            self.status_bar.showMessage("已停止下载（已保留断点进度，下次可续传）", 5000)
+            self.log_viewer.append("\n已停止下载，已完成文件及半截断点进度 (.part) 已保留，下次可直接续传。")
         elif exit_code == EXIT_MEDIA_FAILED:
             self.status_bar.showMessage("下载完成（部分媒体文件下载失败）", 5000)
             self.log_viewer.append("\n下载完成，部分媒体文件未能成功下载")

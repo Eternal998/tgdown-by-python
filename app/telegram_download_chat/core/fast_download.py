@@ -318,14 +318,21 @@ class ParallelTransferrer:
             part_count,
         )
 
+    @staticmethod
+    def get_part_size(file_size: int, part_size_kb: Optional[float] = None) -> int:
+        """Return aligned chunk size in bytes for a given file size."""
+        return int((part_size_kb or utils.get_appropriated_part_size(file_size)) * 1024)
+
     async def _init_download(
         self,
         connections: int,
         file: TypeLocation,
         part_count: int,
         part_size: int,
+        start_part: int = 0,
     ) -> None:
-        minimum, remainder = divmod(part_count, connections)
+        remaining_parts = max(0, part_count - start_part)
+        minimum, remainder = divmod(remaining_parts, connections)
 
         def get_part_count() -> int:
             nonlocal remainder
@@ -337,12 +344,16 @@ class ParallelTransferrer:
         # The first sender exports+imports the cross-DC auth, so create it
         # serially before fanning out the rest.
         first = await self._create_download_sender(
-            file, 0, part_size, connections * part_size, get_part_count()
+            file, start_part, part_size, connections * part_size, get_part_count()
         )
         rest = await asyncio.gather(
             *[
                 self._create_download_sender(
-                    file, i, part_size, connections * part_size, get_part_count()
+                    file,
+                    start_part + i,
+                    part_size,
+                    connections * part_size,
+                    get_part_count(),
                 )
                 for i in range(1, connections)
             ]
@@ -355,24 +366,32 @@ class ParallelTransferrer:
         file_size: int,
         part_size_kb: Optional[float] = None,
         connection_count: Optional[int] = None,
+        start_offset: int = 0,
     ) -> AsyncGenerator[bytes, None]:
         connection_count = connection_count or self._get_connection_count(file_size)
-        part_size = (part_size_kb or utils.get_appropriated_part_size(file_size)) * 1024
+        part_size = self.get_part_size(file_size, part_size_kb)
         part_count = math.ceil(file_size / part_size)
-        # Don't open more connections than there are parts.
-        connection_count = max(1, min(connection_count, part_count))
+        start_part = max(0, min(part_count, start_offset // part_size))
+        remaining_parts = part_count - start_part
+        if remaining_parts <= 0:
+            return
+        # Don't open more connections than there are remaining parts.
+        connection_count = max(1, min(connection_count, remaining_parts))
         log.debug(
-            "Parallel download: dc=%d connections=%d part_size=%d part_count=%d",
+            "Parallel download: dc=%d connections=%d part_size=%d start_part=%d part_count=%d",
             self.dc_id,
             connection_count,
             part_size,
+            start_part,
             part_count,
         )
         self._install_log_filter()
         try:
-            await self._init_download(connection_count, file, part_count, part_size)
+            await self._init_download(
+                connection_count, file, part_count, part_size, start_part=start_part
+            )
 
-            part = 0
+            part = start_part
             while part < part_count:
                 tasks = [
                     self.loop.create_task(sender.next()) for sender in self.senders
@@ -405,13 +424,15 @@ async def download_file(
     *,
     file_size: Optional[int] = None,
     connection_count: Optional[int] = None,
+    start_offset: int = 0,
     progress_callback=None,
 ) -> BinaryIO:
     """Download `location` to the writable binary stream `out`.
 
     `location` may be a Telethon `Document`/`Photo` (in which case dc_id and
     size are extracted) or an already-resolved `Input*FileLocation` paired
-    with `file_size`.
+    with `file_size`. When `start_offset` > 0, resumes from the aligned part
+    boundary; `out` should already be positioned at that offset.
     """
     size = file_size if file_size is not None else getattr(location, "size", None)
     dc_id, input_location = utils.get_input_location(location)
@@ -420,9 +441,13 @@ async def download_file(
 
     downloader = ParallelTransferrer(client, dc_id)
     async for chunk in downloader.download(
-        input_location, size, connection_count=connection_count
+        input_location,
+        size,
+        connection_count=connection_count,
+        start_offset=start_offset,
     ):
         out.write(chunk)
+        out.flush()
         if progress_callback:
             r = progress_callback(out.tell(), size)
             if inspect.isawaitable(r):

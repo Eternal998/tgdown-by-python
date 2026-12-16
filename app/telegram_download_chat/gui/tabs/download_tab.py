@@ -418,7 +418,7 @@ class DownloadTab(QWidget):
         self.stop_btn.setFixedHeight(38)
         self.stop_btn.setCursor(Qt.PointingHandCursor)
         self.stop_btn.setEnabled(False)
-        self.stop_btn.setToolTip("立即停止下载并自动清理未完成的临时文件")
+        self.stop_btn.setToolTip("立即停止下载并保留半截文件进度（下次可续传）")
         self.stop_btn.setStyleSheet("""
             QPushButton {
                 background-color: #f44336;

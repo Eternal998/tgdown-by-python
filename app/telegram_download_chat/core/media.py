@@ -28,7 +28,7 @@ from telethon.tl.types import (
     WebPage,
 )
 
-from .fast_download import FastDownloadStalled
+from .fast_download import FastDownloadStalled, ParallelTransferrer
 from .fast_download import download_file as fast_download_file
 from .progress import emit_progress
 
@@ -562,32 +562,92 @@ class MediaMixin:
         download_to: Path,
         message_id: str,
     ) -> Optional[Path]:
-        """Download binary media atomically via a .part temporary file."""
+        """Download binary media atomically via a .part temporary file with byte-level resume."""
         enabled, connections, threshold_bytes = self._resolve_fast_download_settings()
         binary_obj, file_size = self._extract_binary_object(media)
         part_path = download_to.with_name(f"{download_to.name}.part")
+        meta_path = download_to.with_name(f"{download_to.name}.part.meta")
 
-        def _cleanup_part() -> None:
+        def _cleanup_part_and_meta() -> None:
+            for p in (part_path, meta_path):
+                try:
+                    if p.exists():
+                        p.unlink()
+                except OSError:
+                    pass
+
+        def _cleanup_meta_only() -> None:
             try:
-                if part_path.exists():
-                    part_path.unlink()
+                if meta_path.exists():
+                    meta_path.unlink()
             except OSError:
                 pass
 
-        _cleanup_part()
+        def _read_valid_resume_offset(target_obj: Any, target_size: Optional[int]) -> int:
+            """Return aligned resume byte offset if .part & .part.meta match target media."""
+            if target_obj is None or target_size is None or target_size <= 0:
+                return 0
+            if not part_path.exists():
+                return 0
+            if not meta_path.exists():
+                # Unknown origin legacy .part without metadata: discard safely once
+                _cleanup_part_and_meta()
+                return 0
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                expected_id = getattr(target_obj, "id", None)
+                if meta.get("id") != expected_id or int(meta.get("size") or 0) != int(target_size):
+                    _cleanup_part_and_meta()
+                    return 0
+                existing_sz = part_path.stat().st_size
+                if existing_sz <= 0:
+                    return 0
+                if existing_sz >= target_size:
+                    return int(target_size)
+                part_size = ParallelTransferrer.get_part_size(target_size)
+                return (existing_sz // part_size) * part_size
+            except Exception:
+                _cleanup_part_and_meta()
+                return 0
+
+        def _write_part_meta(target_obj: Any, target_size: int) -> None:
+            try:
+                meta_path.write_text(
+                    json.dumps(
+                        {
+                            "id": getattr(target_obj, "id", None),
+                            "size": int(target_size),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+        initial_resume = _read_valid_resume_offset(binary_obj, file_size)
+        if initial_resume > 0:
+            self.logger.info(
+                "Resuming message %s (%s) from %d / %d bytes",
+                message_id,
+                download_to.name,
+                initial_resume,
+                file_size or 0,
+            )
 
         meta_map = getattr(self, "_inflight_meta", None)
         if isinstance(meta_map, dict) and message_id:
             meta_map[message_id] = {
                 "id": message_id,
                 "name": download_to.name,
-                "current": 0,
+                "current": initial_resume,
                 "total": int(file_size) if isinstance(file_size, int) and file_size > 0 else 0,
                 "mode": "准备中",
             }
+        if initial_resume > 0 and isinstance(getattr(self, "_inflight_bytes", None), dict) and message_id:
+            self._inflight_bytes[message_id] = initial_resume
 
-        def _make_progress_cb():
-            last_seen = 0
+        def _make_progress_cb(start_pos: int = 0):
+            last_seen = max(0, int(start_pos))
 
             def _cb(current: int, _total: int) -> None:
                 nonlocal last_seen
@@ -602,40 +662,63 @@ class MediaMixin:
             return _cb
 
         async def _try_fast_download(
-            target_obj: Any, target_size: Optional[int], conn_count: int
+            target_obj: Any,
+            target_size: Optional[int],
+            conn_count: int,
+            *,
+            ignore_threshold: bool = False,
         ) -> bool:
-            """Run fast_download_file into part_path and atomically promote on success."""
-            if not (
-                enabled
-                and target_obj is not None
-                and target_size is not None
-                and target_size >= threshold_bytes
-                and conn_count >= 1
-            ):
+            """Run fast_download_file into part_path from aligned resume offset."""
+            if target_obj is None or target_size is None or target_size <= 0 or conn_count < 1:
                 return False
+            if not ignore_threshold and (not enabled or target_size < threshold_bytes):
+                return False
+
+            resume_offset = _read_valid_resume_offset(target_obj, target_size)
+            if resume_offset >= target_size and part_path.exists():
+                os.replace(part_path, download_to)
+                _cleanup_meta_only()
+                return True
+
             self.logger.debug(
-                "Fast download for message %s: size=%d connections=%d",
+                "Fast download for message %s: size=%d offset=%d connections=%d",
                 message_id,
                 target_size,
+                resume_offset,
                 conn_count,
             )
             if isinstance(meta_map, dict) and message_id in meta_map:
-                meta_map[message_id]["mode"] = f"多线程({conn_count})"
+                meta_map[message_id]["mode"] = (
+                    f"多线程({conn_count})" if conn_count > 1 else "单线程(续传)"
+                )
                 meta_map[message_id]["total"] = int(target_size)
-                meta_map[message_id]["current"] = 0
-            with part_path.open("wb") as fh:
+                meta_map[message_id]["current"] = resume_offset
+            if isinstance(getattr(self, "_inflight_bytes", None), dict) and message_id:
+                self._inflight_bytes[message_id] = resume_offset
+
+            _write_part_meta(target_obj, target_size)
+            if resume_offset > 0 and part_path.exists():
+                fh_ctx = part_path.open("r+b")
+            else:
+                resume_offset = 0
+                fh_ctx = part_path.open("wb")
+
+            with fh_ctx as fh:
+                fh.seek(resume_offset)
+                fh.truncate(resume_offset)
                 await fast_download_file(
                     self.client,
                     target_obj,
                     fh,
                     file_size=target_size,
                     connection_count=conn_count,
-                    progress_callback=_make_progress_cb(),
+                    start_offset=resume_offset,
+                    progress_callback=_make_progress_cb(resume_offset),
                 )
             if part_path.exists() and part_path.stat().st_size > 0:
                 os.replace(part_path, download_to)
+                _cleanup_meta_only()
                 return True
-            _cleanup_part()
             return False
 
         def _is_expired_ref_error(exc: Exception) -> bool:
@@ -656,9 +739,8 @@ class MediaMixin:
                         return download_to
                     break
                 except Exception as e:
-                    _cleanup_part()
+                    # Keep .part and .part.meta intact so retries / thread switches resume!
                     if _is_expired_ref_error(e) and not refetched:
-                        # Refresh the message first and re-run multi-connection fast download
                         fresh = await self._refetch_message(active_msg, message_id)
                         if fresh is not None and getattr(fresh, "media", None):
                             stats = getattr(self, "_media_stats", None)
@@ -680,7 +762,7 @@ class MediaMixin:
                         if next_conn >= 2 and next_conn < used:
                             used = next_conn
                             self.logger.info(
-                                "Retrying parallel download for message %s with %d threads",
+                                "Retrying parallel download for message %s with %d threads (keeping progress)",
                                 message_id,
                                 used,
                             )
@@ -692,23 +774,53 @@ class MediaMixin:
                         stats.fast_download_fallbacks += 1
                     self.logger.warning(
                         "Fast download failed for message %s (%s); "
-                        "falling back to standard downloader",
+                        "switching to single-connection resume downloader",
                         message_id,
                         e,
                     )
                     break
 
-        # Standard path: pass active_msg (already refreshed if needed)
+        # Single-connection chunked resume path first (preserves .part progress!)
+        if active_obj is not None and active_size is not None and active_size > 0:
+            try:
+                if await _try_fast_download(
+                    active_obj, active_size, 1, ignore_threshold=True
+                ):
+                    return download_to
+            except Exception as e:
+                if _is_expired_ref_error(e) and not refetched:
+                    fresh = await self._refetch_message(active_msg, message_id)
+                    if fresh is not None and getattr(fresh, "media", None):
+                        stats = getattr(self, "_media_stats", None)
+                        if stats is not None:
+                            stats.expired_reference_retries += 1
+                        refetched = True
+                        active_msg = fresh
+                        active_obj, active_size = self._extract_binary_object(fresh.media)
+                        if active_obj is not None and active_size is not None:
+                            if await _try_fast_download(
+                                active_obj, active_size, 1, ignore_threshold=True
+                            ):
+                                return download_to
+                self.logger.warning(
+                    "Single-connection chunked download failed for message %s (%s); "
+                    "falling back to Telethon download_media",
+                    message_id,
+                    e,
+                )
+
+        # Final fallback: Telethon standard download_media (does not support mid-file resume)
+        _cleanup_part_and_meta()
         self.logger.debug("Standard download for message %s", message_id)
         if isinstance(meta_map, dict) and message_id in meta_map:
             meta_map[message_id]["mode"] = "单线程"
             meta_map[message_id]["current"] = 0
         try:
             downloaded = await self.client.download_media(
-                active_msg, file=part_path, progress_callback=_make_progress_cb()
+                active_msg, file=part_path, progress_callback=_make_progress_cb(0)
             )
         except FileReferenceExpiredError:
-            _cleanup_part()
+            _cleanup_part_and_meta()
             fresh = await self._refetch_message(active_msg, message_id)
             if fresh is None:
                 raise
@@ -716,18 +828,19 @@ class MediaMixin:
             if stats is not None:
                 stats.expired_reference_retries += 1
             downloaded = await self.client.download_media(
-                fresh, file=part_path, progress_callback=_make_progress_cb()
+                fresh, file=part_path, progress_callback=_make_progress_cb(0)
             )
         except Exception:
-            _cleanup_part()
+            _cleanup_part_and_meta()
             raise
 
         actual_path = Path(downloaded) if downloaded else part_path
         if actual_path.exists() and actual_path.stat().st_size > 0:
             if actual_path != download_to:
                 os.replace(actual_path, download_to)
+            _cleanup_meta_only()
             return download_to
-        _cleanup_part()
+        _cleanup_part_and_meta()
         return None
 
     async def _refetch_message(self, message: Any, message_id: Any) -> Optional[Any]:
@@ -1004,14 +1117,7 @@ class MediaMixin:
         await self._detect_premium_once()
         self._media_comment_pass = comments
 
-        # Clean up any leftover .part files from an aborted run before starting
-        if attachments_dir.exists():
-            for leftover in attachments_dir.rglob("*.part"):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
-
+        # Keep valid .part + .part.meta files intact so interrupted downloads resume byte-for-byte!
         self._reset_live_speed()
         # Fresh per-run counters for the post-download summary.
         self._media_stats = MediaStats()
