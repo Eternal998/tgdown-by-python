@@ -27,6 +27,7 @@ from telegram_download_chat.gui.tabs.convert_tab import ConvertTab
 from telegram_download_chat.gui.tabs.download_tab import DownloadTab
 from telegram_download_chat.gui.tabs.settings_tab import SettingsTab
 from telegram_download_chat.gui.utils.config import ConfigManager
+from telegram_download_chat.gui.widgets.active_downloads import ActiveDownloadsWidget
 from telegram_download_chat.gui.widgets.file_list import FileListWidget
 from telegram_download_chat.gui.widgets.log_viewer import LogViewer
 from telegram_download_chat.gui.worker import WorkerThread
@@ -127,26 +128,28 @@ class MainWindow(QMainWindow):
         # Create tabs
         self._create_tabs()
 
-        # Bottom panel (log viewer + file list hidden until results exist)
-        bottom_panel = QWidget()
-        bottom_layout = QVBoxLayout(bottom_panel)
-        bottom_layout.setContentsMargins(0, 0, 0, 0)
-        bottom_layout.setSpacing(4)
+        # Bottom tab panel: live per-file downloads | logs | generated files
+        self.bottom_tabs = QTabWidget()
+
+        self.active_downloads = ActiveDownloadsWidget()
+        self.bottom_tabs.addTab(self.active_downloads, "正在下载 (单文件进度)")
 
         self.log_viewer = LogViewer()
-        bottom_layout.addWidget(self.log_viewer)
+        self.log_viewer.log_text.setMinimumHeight(80)
+        self.log_viewer.log_text.setMaximumHeight(16777215)
+        self.log_viewer.expand_btn.setVisible(False)
+        self.bottom_tabs.addTab(self.log_viewer, "运行日志")
 
         self.file_list = FileListWidget()
-        self.file_list.setVisible(False)
-        bottom_layout.addWidget(self.file_list, 1)
+        self.bottom_tabs.addTab(self.file_list, "已生成文件")
 
-        # Vertical splitter lets user resize tabs vs logs cleanly
+        # Vertical splitter lets user resize main tabs vs bottom panel cleanly
         self.main_splitter = QSplitter(Qt.Vertical)
         self.main_splitter.addWidget(self.tab_widget)
-        self.main_splitter.addWidget(bottom_panel)
+        self.main_splitter.addWidget(self.bottom_tabs)
         self.main_splitter.setStretchFactor(0, 3)
-        self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([560, 170])
+        self.main_splitter.setStretchFactor(1, 2)
+        self.main_splitter.setSizes([520, 230])
         main_layout.addWidget(self.main_splitter, 1)
 
         # Create status bar
@@ -178,7 +181,7 @@ class MainWindow(QMainWindow):
         # 视图菜单
         view_menu = menubar.addMenu("视图(&V)")
 
-        self.toggle_log_action = QAction("显示运行日志(&L)", self, checkable=True)
+        self.toggle_log_action = QAction("显示底部面板(&L)", self, checkable=True)
         self.toggle_log_action.setChecked(True)
         self.toggle_log_action.triggered.connect(self._toggle_log_visibility)
         view_menu.addAction(self.toggle_log_action)
@@ -265,12 +268,12 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     logging.warning(f"Error restoring window state: {e}")
 
-            # Load log visibility
+            # Load bottom panel visibility
             log_visible = self.config.get("window.log_visible", True)
             if hasattr(self, "toggle_log_action"):
                 self.toggle_log_action.setChecked(log_visible)
-            if hasattr(self, "log_viewer"):
-                self.log_viewer.setVisible(log_visible)
+            if hasattr(self, "bottom_tabs"):
+                self.bottom_tabs.setVisible(log_visible)
 
         except Exception as e:
             logging.error(f"Error loading window settings: {e}")
@@ -292,9 +295,9 @@ class MainWindow(QMainWindow):
                 state_hex = bytes(state).hex()
                 self.config.set("window.state", state_hex)
 
-            # Save log visibility if log viewer exists
-            if hasattr(self, "log_viewer"):
-                self.config.set("window.log_visible", self.log_viewer.isVisible())
+            # Save bottom panel visibility
+            if hasattr(self, "bottom_tabs"):
+                self.config.set("window.log_visible", self.bottom_tabs.isVisible())
 
         except Exception as e:
             logging.error(f"Error saving window settings: {e}")
@@ -345,8 +348,10 @@ class MainWindow(QMainWindow):
                 self.worker_thread.stop()
                 self.worker_thread.wait()
 
-            # Clear previous logs
+            # Clear previous logs & active downloads table, switch to live downloads tab
             self.log_viewer.clear()
+            self.active_downloads.clear()
+            self.bottom_tabs.setCurrentWidget(self.active_downloads)
 
             # Snapshot existing files before download
             scan_dir = Path(output_dir) if output_dir else get_downloads_dir()
@@ -364,6 +369,7 @@ class MainWindow(QMainWindow):
             self.worker_thread.status_update.connect(self.status_bar.showMessage)
             self.worker_thread.speed_update.connect(self._on_speed_update)
             self.worker_thread.bytes_progress.connect(self._on_bytes_progress)
+            self.worker_thread.active_files_update.connect(self._on_active_files_update)
             self.worker_thread.media_progress.connect(self._on_media_progress)
             self.worker_thread.message_progress.connect(self._on_message_progress)
             self.worker_thread.finished.connect(self._on_worker_finished)
@@ -548,6 +554,11 @@ class MainWindow(QMainWindow):
         ):
             self.download_tab.update_bytes_progress(downloaded_bytes, total_bytes)
 
+    def _on_active_files_update(self, active_files, finished_file):
+        """Update per-file download progress table."""
+        if hasattr(self, "active_downloads"):
+            self.active_downloads.update_state(active_files, finished_file)
+
     def _on_media_progress(self, current: int, total: int, file: str):
         """Handle a structured media-download progress event.
 
@@ -583,20 +594,27 @@ class MainWindow(QMainWindow):
         """Handle worker thread completion."""
         # Update UI and reset progress
         self._on_speed_update(0.0, active=False)
+        if hasattr(self, "active_downloads"):
+            self.active_downloads.mark_all_stopped()
         self.download_tab._set_download_in_progress(False)
         self.download_tab.start_btn.setEnabled(True)
         self.download_tab.stop_btn.setEnabled(False)
 
-        # Update file list
+        # Update file list tab
         if files:
             self.file_list.set_files(files)
-            self.file_list.setVisible(True)
+            idx = self.bottom_tabs.indexOf(self.file_list)
+            if idx >= 0:
+                self.bottom_tabs.setTabText(idx, f"已生成文件 ({len(files)})")
 
             new_files = [f for f in files if f not in self._files_before_download]
             if new_files:
                 self.file_list.file_list.setCurrentRow(0)
         else:
-            self.file_list.setVisible(False)
+            self.file_list.clear_files()
+            idx = self.bottom_tabs.indexOf(self.file_list)
+            if idx >= 0:
+                self.bottom_tabs.setTabText(idx, "已生成文件")
 
         # Show completion message
         if was_stopped:
@@ -640,12 +658,9 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage(f"Telegram 状态: {status}", 3000)
 
     def _toggle_log_visibility(self, visible: bool):
-        """Toggle log viewer visibility.
-
-        Args:
-            visible: Whether to show the log viewer
-        """
-        self.log_viewer.setVisible(visible)
+        """Toggle bottom panel visibility."""
+        if hasattr(self, "bottom_tabs"):
+            self.bottom_tabs.setVisible(visible)
         self.toggle_log_action.setChecked(visible)
 
     def _show_settings_tab(self):

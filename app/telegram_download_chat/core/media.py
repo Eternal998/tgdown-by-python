@@ -505,6 +505,7 @@ class MediaMixin:
         self._total_media_bytes = 0
         self._completed_media_bytes = 0
         self._inflight_bytes = {}
+        self._inflight_meta = {}
 
     def _current_bytes_progress(self) -> Tuple[int, int]:
         """Return (downloaded_bytes_including_inflight, total_bytes)."""
@@ -525,6 +526,9 @@ class MediaMixin:
             inflight = getattr(self, "_inflight_bytes", None)
             if isinstance(inflight, dict):
                 inflight[msg_id] = current_total
+            meta_map = getattr(self, "_inflight_meta", None)
+            if isinstance(meta_map, dict) and msg_id in meta_map:
+                meta_map[msg_id]["current"] = current_total
         if delta <= 0:
             return
         now = time.monotonic()
@@ -536,12 +540,14 @@ class MediaMixin:
         if now - last_emit >= 0.5 and elapsed > 0:
             mbps = (self._speed_window_bytes / _BYTES_PER_MB) / elapsed
             done_bytes, total_bytes = self._current_bytes_progress()
+            active_files = list(getattr(self, "_inflight_meta", {}).values())[:16]
             emit_progress(
                 {
                     "type": "speed",
                     "speed_mbps": round(mbps, 2),
                     "downloaded_bytes": done_bytes,
                     "total_bytes": total_bytes,
+                    "active_files": active_files,
                 },
                 sink=getattr(self, "_progress_sink", None),
             )
@@ -569,6 +575,16 @@ class MediaMixin:
                 pass
 
         _cleanup_part()
+
+        meta_map = getattr(self, "_inflight_meta", None)
+        if isinstance(meta_map, dict) and message_id:
+            meta_map[message_id] = {
+                "id": message_id,
+                "name": download_to.name,
+                "current": 0,
+                "total": int(file_size) if isinstance(file_size, int) and file_size > 0 else 0,
+                "mode": "准备中",
+            }
 
         def _make_progress_cb():
             last_seen = 0
@@ -603,6 +619,10 @@ class MediaMixin:
                 target_size,
                 conn_count,
             )
+            if isinstance(meta_map, dict) and message_id in meta_map:
+                meta_map[message_id]["mode"] = f"多线程({conn_count})"
+                meta_map[message_id]["total"] = int(target_size)
+                meta_map[message_id]["current"] = 0
             with part_path.open("wb") as fh:
                 await fast_download_file(
                     self.client,
@@ -680,6 +700,9 @@ class MediaMixin:
 
         # Standard path: pass active_msg (already refreshed if needed)
         self.logger.debug("Standard download for message %s", message_id)
+        if isinstance(meta_map, dict) and message_id in meta_map:
+            meta_map[message_id]["mode"] = "单线程"
+            meta_map[message_id]["current"] = 0
         try:
             downloaded = await self.client.download_media(
                 active_msg, file=part_path, progress_callback=_make_progress_cb()
@@ -1054,6 +1077,7 @@ class MediaMixin:
         self._total_media_bytes = total_media_bytes
         self._completed_media_bytes = 0
         self._inflight_bytes = {}
+        self._inflight_meta = {}
 
         def _pick_next_index() -> int:
             order = getattr(self, "_download_order", "images_first")
@@ -1129,6 +1153,8 @@ class MediaMixin:
                 try:
                     path = await self.download_message_media(msg, attachments_dir)
                     self._inflight_bytes.pop(msg_id, None)
+                    finished_meta = self._inflight_meta.pop(msg_id, None)
+                    actual_sz = 0
                     if path:
                         try:
                             actual_sz = Path(path).stat().st_size
@@ -1149,15 +1175,24 @@ class MediaMixin:
                         )
                     completed += 1
                     done_bytes, cur_total_bytes = self._current_bytes_progress()
+                    payload = {
+                        "type": "media",
+                        "current": completed,
+                        "total": total,
+                        "file": results.get(msg_id),
+                        "downloaded_bytes": done_bytes,
+                        "total_bytes": cur_total_bytes,
+                    }
+                    if finished_meta is not None:
+                        payload["finished_file"] = {
+                            "id": msg_id,
+                            "name": finished_meta.get("name", ""),
+                            "total": actual_sz or finished_meta.get("total", 0),
+                            "ok": bool(path),
+                        }
+                        payload["active_files"] = list(self._inflight_meta.values())[:16]
                     emit_progress(
-                        {
-                            "type": "media",
-                            "current": completed,
-                            "total": total,
-                            "file": results.get(msg_id),
-                            "downloaded_bytes": done_bytes,
-                            "total_bytes": cur_total_bytes,
-                        },
+                        payload,
                         sink=getattr(self, "_progress_sink", None),
                     )
                     if completed % log_interval == 0 or completed == total:
@@ -1167,9 +1202,11 @@ class MediaMixin:
                         )
                 except asyncio.CancelledError:
                     self._inflight_bytes.pop(msg_id, None)
+                    self._inflight_meta.pop(msg_id, None)
                     return
                 except Exception as e:
                     self._inflight_bytes.pop(msg_id, None)
+                    self._inflight_meta.pop(msg_id, None)
                     self.logger.warning(
                         f"Media download task failed for message {msg_id}: {e}"
                     )

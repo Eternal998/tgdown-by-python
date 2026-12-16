@@ -21,6 +21,7 @@ class WorkerThread(QThread):
     status_update = Signal(str)  # parsed status for status bar
     speed_update = Signal(float)  # live download speed in MB/s
     bytes_progress = Signal(object, object)  # downloaded_bytes, total_bytes (64-bit safe)
+    active_files_update = Signal(object, object)  # active_list, finished_file_dict|None
     media_progress = Signal(int, int, str)  # current, total, file (relative path)
     message_progress = Signal(int, str)  # fetched count, last message date (ISO)
     media_summary = Signal(dict)  # post-media-download summary counters
@@ -134,6 +135,9 @@ class WorkerThread(QThread):
                 tot_b = event.get("total_bytes")
                 if dl_b is not None and tot_b is not None and int(tot_b) > 0:
                     self.bytes_progress.emit(int(dl_b), int(tot_b))
+                active_files = event.get("active_files")
+                if isinstance(active_files, list):
+                    self.active_files_update.emit(active_files, None)
             except (TypeError, ValueError):
                 return
         elif etype == "media":
@@ -154,6 +158,13 @@ class WorkerThread(QThread):
                     self.bytes_progress.emit(int(dl_b), int(tot_b))
             except (TypeError, ValueError):
                 pass
+            active_files = event.get("active_files")
+            finished_file = event.get("finished_file")
+            if isinstance(active_files, list) or isinstance(finished_file, dict):
+                self.active_files_update.emit(
+                    active_files if isinstance(active_files, list) else None,
+                    finished_file if isinstance(finished_file, dict) else None,
+                )
         elif etype == "messages":
             try:
                 fetched = int(event.get("fetched") or 0)
