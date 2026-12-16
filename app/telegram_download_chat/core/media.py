@@ -1,0 +1,1390 @@
+"""Media download functionality for Telegram messages."""
+
+import asyncio
+import json
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from telethon.errors import FileReferenceExpiredError, FloodWaitError
+from telethon.tl.types import (
+    Document,
+    DocumentAttributeFilename,
+    DocumentAttributeSticker,
+    GeoPoint,
+    MessageMediaContact,
+    MessageMediaDice,
+    MessageMediaDocument,
+    MessageMediaGame,
+    MessageMediaGeo,
+    MessageMediaGeoLive,
+    MessageMediaPhoto,
+    MessageMediaPoll,
+    MessageMediaVenue,
+    MessageMediaWebPage,
+    Photo,
+    WebPage,
+)
+
+from .fast_download import FastDownloadStalled
+from .fast_download import download_file as fast_download_file
+from .progress import emit_progress
+
+# ---------------------------------------------------------------------------
+# Category constants — these become the subdirectory names under attachments/
+# ---------------------------------------------------------------------------
+_CAT_IMAGES = "images"
+_CAT_VIDEOS = "videos"
+_CAT_AUDIO = "audio"
+_CAT_STICKERS = "stickers"
+_CAT_DOCUMENTS = "documents"
+_CAT_ARCHIVES = "archives"
+_CAT_CONTACTS = "contacts"
+_CAT_LOCATIONS = "locations"
+_CAT_POLLS = "polls"
+_CAT_OTHER = "other"
+
+_ARCHIVE_MIMES = {
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-rar-compressed",
+    "application/x-rar",
+    "application/x-7z-compressed",
+    "application/x-bzip2",
+    "application/gzip",
+    "application/x-tar",
+}
+
+_DOCUMENT_MIMES = {
+    "application/pdf",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/epub+zip",
+    "application/x-mobipocket-ebook",
+    "application/json",
+    "application/xml",
+}
+
+_MIME_TO_EXT = {
+    # Images
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/tiff": ".tiff",
+    "image/bmp": ".bmp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/avif": ".avif",
+    "image/jxl": ".jxl",
+    "image/x-icon": ".ico",
+    # Video
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "video/quicktime": ".mov",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "video/x-flv": ".flv",
+    "video/x-ms-wmv": ".wmv",
+    "video/3gpp": ".3gp",
+    "video/3gpp2": ".3g2",
+    "video/ogg": ".ogv",
+    "video/mpeg": ".mpg",
+    # Audio
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/ogg": ".ogg",
+    "audio/mp4": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/x-aac": ".aac",
+    "audio/x-wav": ".wav",
+    "audio/wav": ".wav",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/opus": ".opus",
+    "audio/webm": ".weba",
+    "audio/amr": ".amr",
+    # Documents / text
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/csv": ".csv",
+    "text/html": ".html",
+    "text/css": ".css",
+    "text/javascript": ".js",
+    "application/javascript": ".js",
+    "application/json": ".json",
+    "application/xml": ".xml",
+    "text/xml": ".xml",
+    "text/markdown": ".md",
+    "application/x-yaml": ".yaml",
+    "text/yaml": ".yaml",
+    "application/rtf": ".rtf",
+    # Microsoft Office
+    "application/msword": ".doc",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.ms-excel": ".xls",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    # OpenDocument
+    "application/vnd.oasis.opendocument.text": ".odt",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+    # E-books
+    "application/epub+zip": ".epub",
+    "application/x-mobipocket-ebook": ".mobi",
+    # Archives
+    "application/zip": ".zip",
+    "application/x-zip-compressed": ".zip",
+    "application/x-rar-compressed": ".rar",
+    "application/x-rar": ".rar",
+    "application/x-7z-compressed": ".7z",
+    "application/x-bzip2": ".bz2",
+    "application/gzip": ".gz",
+    "application/x-tar": ".tar",
+    # Executables / packages
+    "application/vnd.android.package-archive": ".apk",
+    "application/x-apple-diskimage": ".dmg",
+    "application/x-ms-dos-executable": ".exe",
+    "application/x-sh": ".sh",
+    # Telegram-specific
+    "application/x-tgsticker": ".tgs",
+    # Database
+    "application/x-sqlite3": ".db",
+}
+
+
+_BYTES_PER_MB = 1024 * 1024
+
+
+# CLI exit code: every chat was saved, but some --media files were not downloaded.
+EXIT_MEDIA_FAILED = 3
+
+
+@dataclass
+class MediaStats:
+    """Counters accumulated over a single ``--media`` download run.
+
+    Surfaced after a run so the CLI and GUI can show a summary: how many files
+    were downloaded vs. reused from a previous run (cached), how fast, and how
+    many needed a retry (expired file-reference refetch or fast-download
+    fallback) or failed outright.
+    """
+
+    downloaded_files: int = 0
+    downloaded_bytes: int = 0
+    cached_files: int = 0
+    cached_bytes: int = 0
+    failed_files: int = 0
+    # Files that needed a retry, broken down by cause.
+    expired_reference_retries: int = 0
+    fast_download_fallbacks: int = 0
+    # Wall-clock seconds spanning the actual downloads (first start to last
+    # finish); excludes cached-file checks and text-only messages.
+    elapsed_seconds: float = 0.0
+
+    @property
+    def total_files(self) -> int:
+        """All media files present after the run (downloaded + cached)."""
+        return self.downloaded_files + self.cached_files
+
+    @property
+    def total_bytes(self) -> int:
+        """Total bytes across downloaded and cached files."""
+        return self.downloaded_bytes + self.cached_bytes
+
+    @property
+    def speed_mbps(self) -> float:
+        """Average download speed in MB/s.
+
+        Counts only actually-downloaded bytes over the actual-download elapsed
+        window; cached files contribute to neither the numerator nor the basis.
+        """
+        if self.elapsed_seconds <= 0 or self.downloaded_bytes <= 0:
+            return 0.0
+        return (self.downloaded_bytes / _BYTES_PER_MB) / self.elapsed_seconds
+
+    def to_event(self) -> Dict[str, Any]:
+        """A JSON-serializable summary event for structured progress."""
+        return {
+            "type": "media_summary",
+            "total_files": self.total_files,
+            "downloaded_files": self.downloaded_files,
+            "downloaded_bytes": self.downloaded_bytes,
+            "cached_files": self.cached_files,
+            "cached_bytes": self.cached_bytes,
+            "total_bytes": self.total_bytes,
+            "failed_files": self.failed_files,
+            "expired_reference_retries": self.expired_reference_retries,
+            "fast_download_fallbacks": self.fast_download_fallbacks,
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "speed_mbps": round(self.speed_mbps, 3),
+        }
+
+    def summary_line(self) -> str:
+        """A concise human-readable one-to-three line summary."""
+        total_mb = self.total_bytes / _BYTES_PER_MB
+        lines = [
+            f"Media summary: {self.total_files} files, {total_mb:.1f} MB "
+            f"({self.downloaded_files} downloaded, {self.cached_files} cached)"
+        ]
+        if self.downloaded_bytes > 0 and self.elapsed_seconds > 0:
+            lines.append(f"Average speed: {self.speed_mbps:.2f} MB/s")
+        if (
+            self.expired_reference_retries
+            or self.fast_download_fallbacks
+            or self.failed_files
+        ):
+            lines.append(
+                "Retries: "
+                f"{self.expired_reference_retries} expired-reference, "
+                f"{self.fast_download_fallbacks} fast-download fallback; "
+                f"{self.failed_files} failed"
+            )
+        return "\n".join(lines)
+
+
+def relative_attachment_path(path: Path, attachments_dir: Path) -> str:
+    """Return ``path`` relative to ``attachments_dir``, with forward slashes.
+
+    Both sides are resolved first, so an absolute ``path`` and a relative
+    ``attachments_dir`` still relativize. Returns ``path`` unchanged when it
+    lies outside ``attachments_dir``.
+    """
+    try:
+        relative = Path(path).resolve().relative_to(Path(attachments_dir).resolve())
+    except (OSError, ValueError):
+        return str(path).replace("\\", "/")
+    return str(relative).replace("\\", "/")
+
+
+class MediaMixin:
+    """Mixin class for downloading media from Telegram messages."""
+
+    _media_failures: Dict[Tuple[str, bool], Dict[str, Any]]
+
+    # ------------------------------------------------------------------
+    # Public helpers
+    # ------------------------------------------------------------------
+
+    def get_filename(self, media: Any) -> Optional[str]:
+        """Return a filename for the given media object, or None if not downloadable."""
+        if isinstance(media, MessageMediaPhoto):
+            photo = media.photo
+            if isinstance(photo, Photo):
+                return f"{photo.id}.jpg"
+
+        elif isinstance(media, MessageMediaDocument):
+            doc = media.document
+            if isinstance(doc, Document):
+                for attr in doc.attributes:
+                    if isinstance(attr, DocumentAttributeFilename):
+                        # Sanitize: strip path components to prevent traversal
+                        return Path(attr.file_name).name or f"{doc.id}.bin"
+                return f"{doc.id}{self._get_extension_from_mime(doc.mime_type)}"
+
+        elif isinstance(media, MessageMediaWebPage):
+            webpage = media.webpage
+            if isinstance(webpage, WebPage):
+                if webpage.document and isinstance(webpage.document, Document):
+                    doc = webpage.document
+                    for attr in doc.attributes:
+                        if isinstance(attr, DocumentAttributeFilename):
+                            return Path(attr.file_name).name or f"{doc.id}.bin"
+                    return f"{doc.id}{self._get_extension_from_mime(doc.mime_type)}"
+                elif webpage.photo and isinstance(webpage.photo, Photo):
+                    return f"{webpage.photo.id}.jpg"
+            return None
+
+        elif isinstance(media, MessageMediaContact):
+            identifier = media.user_id or media.phone_number or "unknown"
+            return f"contact_{identifier}.vcf"
+
+        elif isinstance(media, MessageMediaGeo):
+            geo = media.geo
+            if isinstance(geo, GeoPoint):
+                return f"location_{geo.lat:.6f}_{geo.long:.6f}.json"
+            return None
+
+        elif isinstance(media, MessageMediaGeoLive):
+            geo = media.geo
+            if isinstance(geo, GeoPoint):
+                return f"live_location_{geo.lat:.6f}_{geo.long:.6f}.json"
+            return None
+
+        elif isinstance(media, MessageMediaVenue):
+            vid = getattr(media, "venue_id", None) or "unknown"
+            return f"venue_{vid}.json"
+
+        elif isinstance(media, MessageMediaPoll):
+            poll_id = getattr(media.poll, "id", "unknown")
+            return f"poll_{poll_id}.json"
+
+        elif isinstance(media, MessageMediaDice):
+            char = media.emoticon[0] if media.emoticon else "unknown"
+            return (
+                f"dice_{ord(char):x}_{media.value}.json"
+                if char != "unknown"
+                else f"dice_unknown_{media.value}.json"
+            )
+
+        elif isinstance(media, MessageMediaGame):
+            game_id = getattr(media.game, "id", "unknown")
+            return f"game_{game_id}.json"
+
+        return None
+
+    def get_predicted_attachment_path(
+        self,
+        media: Any,
+        message_id: str,
+        attachments_dir: Path,
+    ) -> Optional[str]:
+        """Return the relative path (from attachments_dir) where media will be saved.
+
+        Structure: <category>/<message_id>_<filename>
+        """
+        filename = self.get_filename(media)
+        if not filename:
+            return None
+        category = self._get_media_category(media)
+        return f"{category}/{message_id}_{filename}"
+
+    # ------------------------------------------------------------------
+    # Download methods
+    # ------------------------------------------------------------------
+
+    async def download_message_media(
+        self,
+        message: Any,
+        attachments_dir: Path,
+    ) -> Optional[Path]:
+        """Download media from a single message into a category subdirectory.
+
+        Directory structure: attachments_dir/<category>/<message_id>_<filename>
+
+        Returns the path to the saved file, or None on failure/skip.
+        """
+        media = getattr(message, "media", None) or (
+            message.get("media") if isinstance(message, dict) else None
+        )
+        if not media:
+            return None
+
+        filename = self.get_filename(media)
+        if not filename:
+            return None
+
+        message_id = str(
+            getattr(message, "id", None)
+            or (message.get("id") if isinstance(message, dict) else None)
+            or ""
+        )
+        if not message_id:
+            return None
+
+        category = self._get_media_category(media)
+        download_to = attachments_dir / category / f"{message_id}_{filename}"
+
+        # Skip if already downloaded from a previous run (ignore empty 0-byte files)
+        if download_to.exists() and download_to.stat().st_size > 0:
+            self.logger.debug(f"Skipping already-downloaded: {download_to}")
+            self._record_cached(download_to)
+            return download_to
+
+        download_to.parent.mkdir(parents=True, exist_ok=True)
+
+        # Time only actual transfers: the cached early-return above never reaches
+        # here, so cached-file checks and text-only messages stay out of the
+        # MB/s elapsed-time basis (see MediaStats.speed_mbps).
+        dl_start = time.monotonic()
+        try:
+            # Synthetic types: write directly without a network call
+            if self._serialize_synthetic_media(media, download_to):
+                self._record_downloaded(download_to)
+                self._note_download_window(dl_start, time.monotonic())
+                return download_to
+
+            downloaded_path = await self._download_binary_media(
+                message, media, download_to, message_id
+            )
+            if downloaded_path:
+                self.logger.debug(
+                    f"Downloaded media for message {message_id}: {downloaded_path}"
+                )
+                self._record_downloaded(downloaded_path)
+                self._note_download_window(dl_start, time.monotonic())
+                return Path(downloaded_path)
+            self.logger.warning(f"Failed to download media for message {message_id}")
+            self._record_failed(message_id, "no file was downloaded")
+            return None
+        except Exception as e:
+            self.logger.warning(
+                f"Failed to download media for message {message_id}: {e}"
+            )
+            self._record_failed(message_id, str(e) or type(e).__name__)
+            return None
+
+    # ------------------------------------------------------------------
+    # Stat recording helpers (no-ops when no run is active)
+    # ------------------------------------------------------------------
+
+    def _record_cached(self, path: Path) -> None:
+        stats = getattr(self, "_media_stats", None)
+        if stats is None:
+            return
+        stats.cached_files += 1
+        try:
+            stats.cached_bytes += Path(path).stat().st_size
+        except OSError:
+            pass
+
+    def _record_downloaded(self, path: Any) -> None:
+        stats = getattr(self, "_media_stats", None)
+        if stats is None:
+            return
+        stats.downloaded_files += 1
+        try:
+            stats.downloaded_bytes += Path(path).stat().st_size
+        except OSError:
+            pass
+
+    def _record_failed(
+        self, message_id: Optional[str] = None, reason: str = "download failed"
+    ) -> None:
+        stats = getattr(self, "_media_stats", None)
+        if stats is not None:
+            stats.failed_files += 1
+        # ``_media_failures`` is per chat: process_chat_download resets it, because
+        # download_all_media runs several times per chat (split periods, topics,
+        # comments) and resets ``_media_stats`` each time.
+        # A stop cancels downloads in flight; that is not a failed file.
+        if message_id and not getattr(self, "_stop_requested", False):
+            comment = bool(getattr(self, "_media_comment_pass", False))
+            entry: Dict[str, Any] = {
+                "id": int(message_id) if str(message_id).isdigit() else message_id,
+                "reason": reason,
+            }
+            if comment:
+                entry["comment"] = True
+            # Keyed by (id, comment): a comment's discussion id can equal a post id.
+            self.__dict__.setdefault("_media_failures", {})[
+                (str(message_id), comment)
+            ] = entry
+
+    def _note_download_window(self, start: float, end: float) -> None:
+        """Widen the actual-download wall-clock window to span [start, end].
+
+        Tracked as (min start, max end) across all real downloads so the MB/s
+        basis is the time during which downloading happened, not the whole
+        media phase (which also covers cached-file checks and text-only
+        messages). Concurrent cached checks overlap this window, so they don't
+        inflate it. Runs on the asyncio event loop thread, so no lock needed.
+        """
+        window = getattr(self, "_download_window", None)
+        if window is None:
+            self._download_window = [start, end]
+        else:
+            window[0] = min(window[0], start)
+            window[1] = max(window[1], end)
+
+    def _reset_live_speed(self) -> None:
+        """Reset live download speed and byte-progress counters."""
+        self._speed_window_bytes = 0
+        self._speed_window_start = time.monotonic()
+        self._last_speed_emit = self._speed_window_start
+        self._total_media_bytes = 0
+        self._completed_media_bytes = 0
+        self._inflight_bytes = {}
+
+    def _current_bytes_progress(self) -> Tuple[int, int]:
+        """Return (downloaded_bytes_including_inflight, total_bytes)."""
+        done = getattr(self, "_completed_media_bytes", 0) + sum(
+            getattr(self, "_inflight_bytes", {}).values()
+        )
+        total = max(getattr(self, "_total_media_bytes", 0), done)
+        return done, total
+
+    def _record_live_bytes(
+        self,
+        delta: int,
+        msg_id: Optional[str] = None,
+        current_total: Optional[int] = None,
+    ) -> None:
+        """Accumulate transferred bytes and periodically emit live speed + byte progress."""
+        if msg_id and current_total is not None and current_total >= 0:
+            inflight = getattr(self, "_inflight_bytes", None)
+            if isinstance(inflight, dict):
+                inflight[msg_id] = current_total
+        if delta <= 0:
+            return
+        now = time.monotonic()
+        if not hasattr(self, "_speed_window_start"):
+            self._reset_live_speed()
+        self._speed_window_bytes = getattr(self, "_speed_window_bytes", 0) + delta
+        last_emit = getattr(self, "_last_speed_emit", now)
+        elapsed = now - getattr(self, "_speed_window_start", now)
+        if now - last_emit >= 0.5 and elapsed > 0:
+            mbps = (self._speed_window_bytes / _BYTES_PER_MB) / elapsed
+            done_bytes, total_bytes = self._current_bytes_progress()
+            emit_progress(
+                {
+                    "type": "speed",
+                    "speed_mbps": round(mbps, 2),
+                    "downloaded_bytes": done_bytes,
+                    "total_bytes": total_bytes,
+                },
+                sink=getattr(self, "_progress_sink", None),
+            )
+            self._speed_window_bytes = 0
+            self._speed_window_start = now
+            self._last_speed_emit = now
+
+    async def _download_binary_media(
+        self,
+        message: Any,
+        media: Any,
+        download_to: Path,
+        message_id: str,
+    ) -> Optional[Path]:
+        """Download binary media atomically via a .part temporary file."""
+        enabled, connections, threshold_bytes = self._resolve_fast_download_settings()
+        binary_obj, file_size = self._extract_binary_object(media)
+        part_path = download_to.with_name(f"{download_to.name}.part")
+
+        def _cleanup_part() -> None:
+            try:
+                if part_path.exists():
+                    part_path.unlink()
+            except OSError:
+                pass
+
+        _cleanup_part()
+
+        def _make_progress_cb():
+            last_seen = 0
+
+            def _cb(current: int, _total: int) -> None:
+                nonlocal last_seen
+                if current > last_seen:
+                    self._record_live_bytes(
+                        current - last_seen,
+                        msg_id=message_id,
+                        current_total=current,
+                    )
+                    last_seen = current
+
+            return _cb
+
+        async def _try_fast_download(
+            target_obj: Any, target_size: Optional[int], conn_count: int
+        ) -> bool:
+            """Run fast_download_file into part_path and atomically promote on success."""
+            if not (
+                enabled
+                and target_obj is not None
+                and target_size is not None
+                and target_size >= threshold_bytes
+                and conn_count >= 1
+            ):
+                return False
+            self.logger.debug(
+                "Fast download for message %s: size=%d connections=%d",
+                message_id,
+                target_size,
+                conn_count,
+            )
+            with part_path.open("wb") as fh:
+                await fast_download_file(
+                    self.client,
+                    target_obj,
+                    fh,
+                    file_size=target_size,
+                    connection_count=conn_count,
+                    progress_callback=_make_progress_cb(),
+                )
+            if part_path.exists() and part_path.stat().st_size > 0:
+                os.replace(part_path, download_to)
+                return True
+            _cleanup_part()
+            return False
+
+        def _is_expired_ref_error(exc: Exception) -> bool:
+            if isinstance(exc, FileReferenceExpiredError):
+                return True
+            return "file reference has expired" in str(exc).lower()
+
+        active_msg = message
+        active_obj, active_size = binary_obj, file_size
+        refetched = False
+
+        if enabled and active_obj is not None and active_size is not None and active_size >= threshold_bytes:
+            used = getattr(self, "_current_connections", None) or connections
+            for attempt in range(2):
+                try:
+                    if await _try_fast_download(active_obj, active_size, used):
+                        await self._maybe_restore_threads()
+                        return download_to
+                    break
+                except Exception as e:
+                    _cleanup_part()
+                    if _is_expired_ref_error(e) and not refetched:
+                        # Refresh the message first and re-run multi-connection fast download
+                        fresh = await self._refetch_message(active_msg, message_id)
+                        if fresh is not None and getattr(fresh, "media", None):
+                            stats = getattr(self, "_media_stats", None)
+                            if stats is not None:
+                                stats.expired_reference_retries += 1
+                            refetched = True
+                            active_msg = fresh
+                            active_obj, active_size = self._extract_binary_object(fresh.media)
+                            if active_obj is not None and active_size is not None:
+                                self.logger.info(
+                                    "Refreshed file reference for message %s; retrying parallel download (%d threads)",
+                                    message_id,
+                                    used,
+                                )
+                                continue
+                    if isinstance(e, (FloodWaitError, FastDownloadStalled)) and attempt == 0:
+                        await self._reduce_threads_on_throttle(used)
+                        next_conn = getattr(self, "_current_connections", 1)
+                        if next_conn >= 2 and next_conn < used:
+                            used = next_conn
+                            self.logger.info(
+                                "Retrying parallel download for message %s with %d threads",
+                                message_id,
+                                used,
+                            )
+                            continue
+                    if isinstance(e, (FloodWaitError, FastDownloadStalled)):
+                        await self._reduce_threads_on_throttle(used)
+                    stats = getattr(self, "_media_stats", None)
+                    if stats is not None:
+                        stats.fast_download_fallbacks += 1
+                    self.logger.warning(
+                        "Fast download failed for message %s (%s); "
+                        "falling back to standard downloader",
+                        message_id,
+                        e,
+                    )
+                    break
+
+        # Standard path: pass active_msg (already refreshed if needed)
+        self.logger.debug("Standard download for message %s", message_id)
+        try:
+            downloaded = await self.client.download_media(
+                active_msg, file=part_path, progress_callback=_make_progress_cb()
+            )
+        except FileReferenceExpiredError:
+            _cleanup_part()
+            fresh = await self._refetch_message(active_msg, message_id)
+            if fresh is None:
+                raise
+            stats = getattr(self, "_media_stats", None)
+            if stats is not None:
+                stats.expired_reference_retries += 1
+            downloaded = await self.client.download_media(
+                fresh, file=part_path, progress_callback=_make_progress_cb()
+            )
+        except Exception:
+            _cleanup_part()
+            raise
+
+        actual_path = Path(downloaded) if downloaded else part_path
+        if actual_path.exists() and actual_path.stat().st_size > 0:
+            if actual_path != download_to:
+                os.replace(actual_path, download_to)
+            return download_to
+        _cleanup_part()
+        return None
+
+    async def _refetch_message(self, message: Any, message_id: Any) -> Optional[Any]:
+        """Refetch a message by id to obtain a fresh file reference.
+
+        Telegram file references embedded in ``Message`` objects are short-lived;
+        on a throttled run they may expire before the download starts. Resolve the
+        target entity (the stored ``_current_entity`` from the active download, or
+        the message's ``peer_id`` as a fallback), then refetch the message to get a
+        non-stale reference.
+
+        Returns the refetched ``Message`` only if it still carries media whose
+        identity matches the original (so an edited/replaced message does not
+        silently attach the wrong file under the old name), otherwise ``None``
+        (and on any failure).
+        """
+        entity = getattr(self, "_current_entity", None)
+        if entity is None:
+            entity = getattr(message, "peer_id", None)
+        if entity is None:
+            return None
+
+        self.logger.warning(
+            "File reference expired for message %s; refetching…", message_id
+        )
+        try:
+            fresh = await self.client.get_messages(entity, ids=int(message_id))
+        except Exception as e:
+            self.logger.warning(
+                "Failed to refetch message %s for fresh file reference: %s",
+                message_id,
+                e,
+            )
+            return None
+
+        if fresh is None or not getattr(fresh, "media", None):
+            return None
+
+        # Guard against the message being edited/replaced between the original
+        # fetch and the refetch: only the file reference may legitimately change,
+        # not the underlying document/photo. If the identity differs, refuse to
+        # download it under the original file's name/category.
+        original_id = self._media_identity(getattr(message, "media", None))
+        fresh_id = self._media_identity(fresh.media)
+        if original_id is not None and fresh_id != original_id:
+            self.logger.warning(
+                "Refetched message %s has different media (was %s, now %s); "
+                "skipping to avoid attaching the wrong file.",
+                message_id,
+                original_id,
+                fresh_id,
+            )
+            return None
+        return fresh
+
+    def _media_identity(self, media: Any) -> Optional[int]:
+        """Return the stable id of a media's underlying document/photo, or None.
+
+        File references rotate, but the document/photo ``id`` is stable, so it is
+        what distinguishes the original media from a replacement after an edit.
+        """
+        binary_obj, _ = self._extract_binary_object(media)
+        return getattr(binary_obj, "id", None)
+
+    def _resolve_fast_download_settings(self) -> Tuple[bool, int, int]:
+        """Return (enabled, connection_count, threshold_bytes), cached per run."""
+        cached = getattr(self, "_fast_dl_settings", None)
+        if cached is not None:
+            return cached
+
+        settings = (self.config or {}).get("settings", {}) or {}
+        cli_disabled = bool(getattr(self, "_no_fast_download", False))
+        config_enabled = bool(settings.get("fast_download", True))
+        enabled = (not cli_disabled) and config_enabled
+
+        configured = settings.get("media_parallel_connections")
+        if configured is not None:
+            try:
+                connections = max(1, min(16, int(configured)))
+            except (TypeError, ValueError):
+                connections = 4
+        else:
+            # 4 connections for standard accounts, 6 for Premium by default;
+            # _reduce_threads_on_throttle automatically scales down on FloodWait.
+            connections = 6 if getattr(self, "_is_premium", False) else 4
+
+        threshold_mb = settings.get("media_parallel_threshold_mb", 0.5)
+        try:
+            threshold_bytes = max(0, int(float(threshold_mb) * 1024 * 1024))
+        except (TypeError, ValueError):
+            threshold_bytes = 1024 * 1024
+
+        result = (enabled, connections, threshold_bytes)
+        self._fast_dl_settings = result
+        return result
+
+    async def _reduce_threads_on_throttle(self, used: int) -> None:
+        """Halve the live per-file connection count after a rate-limit signal.
+
+        Keeps a floor of 2 (when configured >= 2) so transient proxy hiccups do
+        not trap the rest of the run at single-stream speeds.
+        """
+        lock = getattr(self, "_threads_lock", None)
+        if lock is None:
+            return
+        async with lock:
+            if used != self._current_connections or self._current_connections <= 1:
+                return
+            floor = 2 if getattr(self, "_configured_connections", 4) >= 2 else 1
+            new_conn = max(floor, self._current_connections // 2)
+            self._last_throttle_time = time.monotonic()
+            if new_conn < self._current_connections:
+                self._current_connections = new_conn
+                self.logger.warning("Decrease threads to %d", self._current_connections)
+
+    async def _maybe_restore_threads(self) -> None:
+        """Gradually restore connection count after sustained healthy downloads."""
+        lock = getattr(self, "_threads_lock", None)
+        if lock is None:
+            return
+        target = getattr(self, "_configured_connections", None)
+        if target is None or self._current_connections >= target:
+            return
+        last_throttle = getattr(self, "_last_throttle_time", 0.0)
+        if time.monotonic() - last_throttle < 45.0:
+            return
+        async with lock:
+            target = getattr(self, "_configured_connections", target)
+            if self._current_connections < target and (
+                time.monotonic() - getattr(self, "_last_throttle_time", 0.0) >= 45.0
+            ):
+                self._current_connections += 1
+                self._last_throttle_time = time.monotonic() - 25.0
+                self.logger.info(
+                    "Connection stable; restored parallel threads to %d",
+                    self._current_connections,
+                )
+
+    def _reload_hot_settings(self, force: bool = False) -> None:
+        """Hot-reload concurrency, connection count, threshold, and order from config.yml."""
+        now = time.monotonic()
+        if not force and now - getattr(self, "_last_hot_check", 0.0) < 0.8:
+            return
+        self._last_hot_check = now
+
+        try:
+            from ..paths import get_default_config_path
+
+            cfg_path = get_default_config_path()
+            if not cfg_path.exists():
+                return
+            mtime = cfg_path.stat().st_mtime
+            if not force and mtime == getattr(self, "_last_cfg_mtime", None):
+                return
+            self._last_cfg_mtime = mtime
+
+            import yaml
+
+            with cfg_path.open("r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+            settings = (data.get("settings") or {}) if isinstance(data, dict) else {}
+        except Exception:
+            return
+
+        if not isinstance(self.config, dict):
+            self.config = {}
+        self.config.setdefault("settings", {}).update(settings)
+
+        # 1. File-level concurrency
+        try:
+            new_conc = max(1, min(16, int(settings.get("media_concurrency", 8))))
+        except (TypeError, ValueError):
+            new_conc = 8
+        old_conc = getattr(self, "_target_concurrency", None)
+        self._target_concurrency = new_conc
+        if old_conc is not None and old_conc != new_conc:
+            self.logger.info("热更新并发文件数: %d -> %d", old_conc, new_conc)
+            cond = getattr(self, "_concurrency_cond", None)
+            if cond is not None:
+                async def _notify():
+                    async with cond:
+                        cond.notify_all()
+                try:
+                    asyncio.get_running_loop().create_task(_notify())
+                except RuntimeError:
+                    pass
+
+        # 2. Per-file connections and parallel threshold
+        configured = settings.get("media_parallel_connections")
+        if configured is not None:
+            try:
+                new_conn = max(1, min(16, int(configured)))
+            except (TypeError, ValueError):
+                new_conn = 4
+        else:
+            new_conn = 6 if getattr(self, "_is_premium", False) else 4
+
+        old_cfg_conn = getattr(self, "_configured_connections", None)
+        self._configured_connections = new_conn
+        if old_cfg_conn is not None and old_cfg_conn != new_conn:
+            self._current_connections = new_conn
+            self.logger.info("热更新单文件连接数: %d -> %d", old_cfg_conn, new_conn)
+
+        self._fast_dl_settings = None  # force re-resolve threshold & connections
+
+        # 3. Download order preference
+        new_order = str(settings.get("media_download_order", "images_first") or "images_first")
+        old_order = getattr(self, "_download_order", None)
+        self._download_order = new_order
+        if old_order is not None and old_order != new_order:
+            self.logger.info("热更新下载顺序: %s -> %s", old_order, new_order)
+
+    def _extract_binary_object(
+        self, media: Any
+    ) -> Tuple[Optional[Union[Document, Photo]], Optional[int]]:
+        """Return (Document|Photo, file_size) for fast-downloadable media, or (None, None)."""
+        if isinstance(media, MessageMediaDocument) and isinstance(
+            media.document, Document
+        ):
+            return media.document, getattr(media.document, "size", None)
+
+        if isinstance(media, MessageMediaPhoto) and isinstance(media.photo, Photo):
+            return media.photo, self._largest_photo_size(media.photo)
+
+        if isinstance(media, MessageMediaWebPage):
+            webpage = media.webpage
+            if isinstance(webpage, WebPage):
+                if webpage.document and isinstance(webpage.document, Document):
+                    return webpage.document, getattr(webpage.document, "size", None)
+                if webpage.photo and isinstance(webpage.photo, Photo):
+                    return webpage.photo, self._largest_photo_size(webpage.photo)
+
+        return None, None
+
+    async def _detect_premium_once(self) -> None:
+        """Cache `self._is_premium` from the authenticated user, once per run.
+
+        Premium accounts get a higher per-account download bandwidth ceiling,
+        so we open more parallel chunk connections for them by default.
+        """
+        if getattr(self, "_premium_checked", False):
+            return
+        self._premium_checked = True
+        try:
+            me = await self.client.get_me()
+            self._is_premium = bool(getattr(me, "premium", False))
+        except Exception as e:
+            self.logger.debug("Premium detection failed: %s", e)
+            self._is_premium = False
+        # Invalidate cached settings so the connection count picks up Premium status.
+        self._fast_dl_settings = None
+
+    @staticmethod
+    def _largest_photo_size(photo: Photo) -> Optional[int]:
+        """Largest known byte size across a Photo's available sizes."""
+        sizes = [
+            getattr(s, "size", None) for s in (getattr(photo, "sizes", None) or [])
+        ]
+        sizes = [s for s in sizes if isinstance(s, int)]
+        return max(sizes) if sizes else None
+
+    async def download_all_media(
+        self,
+        messages: List[Any],
+        attachments_dir: Path,
+        comments: bool = False,
+    ) -> Dict[str, str]:
+        """Download media from all messages concurrently (up to 5 at a time).
+
+        Returns dict mapping str(message_id) -> relative path (from attachments_dir)
+        for each successfully downloaded file. Failed files are listed by
+        ``_media_failures``; ``comments`` marks them as channel comments.
+        """
+        await self._detect_premium_once()
+        self._media_comment_pass = comments
+
+        # Clean up any leftover .part files from an aborted run before starting
+        if attachments_dir.exists():
+            for leftover in attachments_dir.rglob("*.part"):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
+
+        self._reset_live_speed()
+        # Fresh per-run counters for the post-download summary.
+        self._media_stats = MediaStats()
+        # [min start, max end] across actual downloads; populated by
+        # _note_download_window. Stays None when nothing is downloaded.
+        self._download_window = None
+
+        enabled, connections, _ = self._resolve_fast_download_settings()
+        self._configured_connections = connections
+        self._current_connections = connections
+        self._last_throttle_time = 0.0
+        self._threads_lock = asyncio.Lock()
+        self._target_concurrency = 8
+        self._download_order = "images_first"
+        self._last_cfg_mtime = None
+        self._last_hot_check = 0.0
+        self._concurrency_cond = asyncio.Condition()
+        self._reload_hot_settings(force=True)
+        connections = self._current_connections
+        if enabled and connections > 1:
+            self.logger.info(
+                "Downloading media attachments (concurrency=%d, threads=%d, order=%s)...",
+                self._target_concurrency,
+                connections,
+                self._download_order,
+            )
+        else:
+            self.logger.info("Downloading media attachments...")
+
+        def _msg_media(msg: Any) -> Any:
+            return getattr(msg, "media", None) or (
+                msg.get("media") if isinstance(msg, dict) else None
+            )
+
+        def _is_downloadable(msg: Any) -> bool:
+            media = _msg_media(msg)
+            return bool(media) and self.get_filename(media) is not None
+
+        media_messages = [msg for msg in messages if _is_downloadable(msg)]
+
+        # Precompute item metadata so priority sorting can run dynamically on hot updates
+        pending: List[Tuple[int, str, int, Any]] = []
+        known_sizes: Dict[str, int] = {}
+        total_media_bytes = 0
+        for idx, msg in enumerate(media_messages):
+            media = _msg_media(msg)
+            cat = self._get_media_category(media) if media else _CAT_OTHER
+            _, fsize = self._extract_binary_object(media) if media else (None, None)
+            if isinstance(fsize, int) and fsize > 0:
+                size_val = fsize
+                total_media_bytes += fsize
+                mid = str(
+                    getattr(msg, "id", None)
+                    or (msg.get("id") if isinstance(msg, dict) else None)
+                    or ""
+                )
+                if mid:
+                    known_sizes[mid] = fsize
+            else:
+                size_val = 10**12
+            pending.append((idx, cat, size_val, msg))
+
+        self._total_media_bytes = total_media_bytes
+        self._completed_media_bytes = 0
+        self._inflight_bytes = {}
+
+        def _pick_next_index() -> int:
+            order = getattr(self, "_download_order", "images_first")
+            if order == "default":
+                return 0
+            best_i = 0
+            best_key = None
+            for i, (orig_idx, cat, size_val, _m) in enumerate(pending):
+                if order == "images_first":
+                    tier = 0 if cat in (_CAT_IMAGES, _CAT_STICKERS) else (2 if cat == _CAT_VIDEOS else 1)
+                    key = (tier, size_val, orig_idx)
+                elif order == "small_first":
+                    key = (size_val, orig_idx)
+                elif order == "videos_first":
+                    tier = 0 if cat == _CAT_VIDEOS else 1
+                    key = (tier, orig_idx)
+                else:
+                    key = (orig_idx,)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_i = i
+            return best_i
+
+        results: Dict[str, str] = {}
+        total = len(pending)
+        completed = 0
+        active_downloads = 0
+        log_interval = max(1, min(50, total // 10)) if total else 1
+
+        if total > 0:
+            emit_progress(
+                {
+                    "type": "media",
+                    "current": 0,
+                    "total": total,
+                    "file": "",
+                    "downloaded_bytes": 0,
+                    "total_bytes": total_media_bytes,
+                },
+                sink=getattr(self, "_progress_sink", None),
+            )
+
+        async def _worker() -> None:
+            nonlocal completed, active_downloads
+            while not self._stop_requested:
+                self._reload_hot_settings()
+                async with self._concurrency_cond:
+                    while (
+                        not self._stop_requested
+                        and pending
+                        and active_downloads >= self._target_concurrency
+                    ):
+                        try:
+                            await asyncio.wait_for(
+                                self._concurrency_cond.wait(), timeout=0.8
+                            )
+                        except asyncio.TimeoutError:
+                            pass
+                        self._reload_hot_settings()
+
+                    if self._stop_requested or not pending:
+                        return
+
+                    pick_idx = _pick_next_index()
+                    _orig_idx, _cat, _sz, msg = pending.pop(pick_idx)
+                    active_downloads += 1
+
+                msg_id = str(
+                    getattr(msg, "id", None)
+                    or (msg.get("id") if isinstance(msg, dict) else None)
+                    or ""
+                )
+                try:
+                    path = await self.download_message_media(msg, attachments_dir)
+                    self._inflight_bytes.pop(msg_id, None)
+                    if path:
+                        try:
+                            actual_sz = Path(path).stat().st_size
+                        except OSError:
+                            actual_sz = 0
+                        est_sz = known_sizes.get(msg_id, 0)
+                        if actual_sz > 0:
+                            self._completed_media_bytes += actual_sz
+                            if est_sz > 0 and actual_sz != est_sz:
+                                self._total_media_bytes = max(
+                                    0, self._total_media_bytes + (actual_sz - est_sz)
+                                )
+                            elif est_sz == 0:
+                                self._total_media_bytes += actual_sz
+                    if path and msg_id:
+                        results[msg_id] = relative_attachment_path(
+                            path, attachments_dir
+                        )
+                    completed += 1
+                    done_bytes, cur_total_bytes = self._current_bytes_progress()
+                    emit_progress(
+                        {
+                            "type": "media",
+                            "current": completed,
+                            "total": total,
+                            "file": results.get(msg_id),
+                            "downloaded_bytes": done_bytes,
+                            "total_bytes": cur_total_bytes,
+                        },
+                        sink=getattr(self, "_progress_sink", None),
+                    )
+                    if completed % log_interval == 0 or completed == total:
+                        pct = int(completed / total * 100)
+                        self.logger.info(
+                            f"Media download progress: {completed}/{total} ({pct}%)"
+                        )
+                except asyncio.CancelledError:
+                    self._inflight_bytes.pop(msg_id, None)
+                    return
+                except Exception as e:
+                    self._inflight_bytes.pop(msg_id, None)
+                    self.logger.warning(
+                        f"Media download task failed for message {msg_id}: {e}"
+                    )
+                    self._record_failed(msg_id, str(e) or type(e).__name__)
+                finally:
+                    async with self._concurrency_cond:
+                        active_downloads = max(0, active_downloads - 1)
+                        self._concurrency_cond.notify_all()
+
+        max_workers = min(16, max(1, total))
+        tasks = [asyncio.create_task(_worker()) for _ in range(max_workers)]
+
+        async def _cancel_watchdog() -> None:
+            # Polls _stop_requested and cancels every still-pending task once
+            # the user (or a signal handler) asks to stop. This is what makes
+            # Ctrl+C actually terminate during a --media run, even if some
+            # task is stuck inside Telethon's parallel-download path.
+            while True:
+                if self._stop_requested:
+                    for t in tasks:
+                        if not t.done():
+                            t.cancel()
+                    return
+                if all(t.done() for t in tasks):
+                    return
+                await asyncio.sleep(0.5)
+
+        watchdog = asyncio.create_task(_cancel_watchdog())
+        try:
+            gather_results = await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            watchdog.cancel()
+            try:
+                await watchdog
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        for r in gather_results:
+            if isinstance(r, asyncio.CancelledError):
+                continue
+            if isinstance(r, Exception):
+                self.logger.warning(f"Media download task failed: {r}")
+        self.logger.info(f"Downloaded {len(results)} media files to {attachments_dir}")
+
+        # Finalize timing and surface the run summary (size/speed/cached/retries)
+        # for both the CLI log and the GUI's structured-progress consumer.
+        # Elapsed is the actual-download wall-clock window, so cached-file checks
+        # and text-only messages stay out of the MB/s basis (0 when nothing was
+        # downloaded — speed_mbps already guards on downloaded_bytes too).
+        window = self._download_window
+        self._media_stats.elapsed_seconds = window[1] - window[0] if window else 0.0
+        if self._media_stats.total_files or self._media_stats.failed_files:
+            self.logger.info(self._media_stats.summary_line())
+        emit_progress(
+            self._media_stats.to_event(),
+            sink=getattr(self, "_progress_sink", None),
+        )
+        self._media_comment_pass = False
+        return results
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _get_media_category(self, media: Any) -> str:
+        """Return the category subdirectory name for a media object."""
+        if isinstance(media, MessageMediaPhoto):
+            return _CAT_IMAGES
+
+        elif isinstance(media, MessageMediaDocument):
+            doc = media.document
+            if isinstance(doc, Document):
+                for attr in doc.attributes:
+                    if isinstance(attr, DocumentAttributeSticker):
+                        return _CAT_STICKERS
+                return self._category_from_mime(doc.mime_type)
+
+        elif isinstance(media, MessageMediaWebPage):
+            webpage = media.webpage
+            if isinstance(webpage, WebPage):
+                if webpage.document and isinstance(webpage.document, Document):
+                    for attr in webpage.document.attributes:
+                        if isinstance(attr, DocumentAttributeSticker):
+                            return _CAT_STICKERS
+                    return self._category_from_mime(webpage.document.mime_type)
+                elif webpage.photo:
+                    return _CAT_IMAGES
+            return _CAT_OTHER
+
+        elif isinstance(media, MessageMediaContact):
+            return _CAT_CONTACTS
+
+        elif isinstance(
+            media, (MessageMediaGeo, MessageMediaGeoLive, MessageMediaVenue)
+        ):
+            return _CAT_LOCATIONS
+
+        elif isinstance(media, MessageMediaPoll):
+            return _CAT_POLLS
+
+        return _CAT_OTHER
+
+    def _category_from_mime(self, mime_type: Optional[str]) -> str:
+        """Map a MIME type string to a category name."""
+        if not mime_type:
+            return _CAT_OTHER
+        if mime_type == "application/x-tgsticker":
+            return _CAT_STICKERS
+        if mime_type.startswith("image/"):
+            return _CAT_IMAGES
+        if mime_type.startswith("video/"):
+            return _CAT_VIDEOS
+        if mime_type.startswith("audio/"):
+            return _CAT_AUDIO
+        if mime_type.startswith("text/"):
+            return _CAT_DOCUMENTS
+        if mime_type in _ARCHIVE_MIMES:
+            return _CAT_ARCHIVES
+        if mime_type in _DOCUMENT_MIMES:
+            return _CAT_DOCUMENTS
+        return _CAT_OTHER
+
+    def _get_extension_from_mime(self, mime_type: Optional[str]) -> str:
+        """Derive a file extension from a MIME type string."""
+        if not mime_type:
+            return ".bin"
+        return _MIME_TO_EXT.get(mime_type, ".bin")
+
+    def _serialize_synthetic_media(self, media: Any, target_path: Path) -> bool:
+        """Write vCard/JSON for non-binary media types directly to disk.
+
+        Returns True if handled here (no Telethon download call needed).
+        """
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if isinstance(media, MessageMediaContact):
+            if media.vcard:
+                content = media.vcard
+            else:
+                content = (
+                    "BEGIN:VCARD\nVERSION:3.0\n"
+                    f"FN:{media.first_name} {media.last_name}\n"
+                    f"TEL:{media.phone_number}\n"
+                    "END:VCARD\n"
+                )
+            target_path.write_text(content, encoding="utf-8")
+            return True
+
+        elif isinstance(media, (MessageMediaGeo, MessageMediaGeoLive)):
+            geo = media.geo
+            if not isinstance(geo, GeoPoint):
+                return False
+            data: dict = {"lat": geo.lat, "long": geo.long}
+            if isinstance(media, MessageMediaGeoLive):
+                data["heading"] = getattr(media, "heading", None)
+                data["period"] = media.period
+            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+
+        elif isinstance(media, MessageMediaVenue):
+            geo = media.geo
+            data = {
+                "title": media.title,
+                "address": media.address,
+                "provider": media.provider,
+                "venue_id": media.venue_id,
+                "venue_type": media.venue_type,
+                "lat": geo.lat if isinstance(geo, GeoPoint) else None,
+                "long": geo.long if isinstance(geo, GeoPoint) else None,
+            }
+            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+
+        elif isinstance(media, MessageMediaPoll):
+            poll = media.poll
+            results = media.results
+            answers = []
+            for ans in poll.answers or []:
+                text_val = ans.text
+                if hasattr(text_val, "text"):
+                    text_val = text_val.text
+                answers.append({"text": text_val, "option": ans.option.hex()})
+            result_map = {}
+            if results and results.results:
+                for r in results.results:
+                    result_map[r.option.hex()] = r.voters
+            for ans in answers:
+                ans["voters"] = result_map.get(ans["option"], None)
+            question = poll.question
+            if hasattr(question, "text"):
+                question = question.text
+            data = {
+                "question": question,
+                "answers": answers,
+                "total_voters": getattr(results, "total_voters", None),
+                "closed": poll.closed,
+                "quiz": poll.quiz,
+            }
+            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+
+        elif isinstance(media, MessageMediaDice):
+            data = {"emoticon": media.emoticon, "value": media.value}
+            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+
+        elif isinstance(media, MessageMediaGame):
+            game = media.game
+            data = {
+                "id": game.id,
+                "short_name": game.short_name,
+                "title": game.title,
+                "description": game.description,
+            }
+            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            return True
+
+        return False
