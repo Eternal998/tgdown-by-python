@@ -68,6 +68,7 @@ class DownloadTab(QWidget):
         self._loading_settings = False
         self._debug_enabled = False
         self._stt_enabled = False
+        self._cached_dialogs = []
         self._hot_save_timer = QTimer(self)
         self._hot_save_timer.setSingleShot(True)
         self._hot_save_timer.setInterval(300)
@@ -119,14 +120,19 @@ class DownloadTab(QWidget):
         self.chat_edit.setMinimumHeight(34)
 
         self.chat_history_combo = QComboBox()
-        self.chat_history_combo.setMinimumWidth(170)
-        self.chat_history_combo.setMaximumWidth(260)
+        self.chat_history_combo.setMinimumWidth(150)
+        self.chat_history_combo.setMaximumWidth(220)
         self.chat_history_combo.setToolTip("快速选择历史抓取过的频道/群组")
+
+        self.pick_chat_btn = QPushButton("🔄 获取群组列表")
+        self.pick_chat_btn.setToolTip("从当前已登录 Telegram 账号读取所有已加入的群组/频道（含私有群与锁定群）")
+        self.pick_chat_btn.clicked.connect(self._open_chat_picker)
 
         chat_row = QHBoxLayout()
         chat_row.setSpacing(6)
         chat_row.addWidget(self.chat_edit, 1)
         chat_row.addWidget(self.chat_history_combo)
+        chat_row.addWidget(self.pick_chat_btn)
         form.addRow("频道 / 群组:", chat_row)
 
         self.download_dir_edit = QLineEdit()
@@ -565,6 +571,45 @@ class DownloadTab(QWidget):
         target = self.chat_history_combo.itemData(index)
         if target:
             self.chat_edit.setText(str(target))
+
+    def _open_chat_picker(self):
+        """Open dialog to browse and pick any joined Telegram group/channel."""
+        if not self.start_btn.isEnabled():
+            QMessageBox.information(
+                self,
+                "提示",
+                "当前正在执行下载任务，会话文件正在被占用。\n请先停止下载或等待完成后再获取群组列表。",
+            )
+            return
+        from ..widgets.chat_picker_dialog import ChatPickerDialog
+
+        dlg = ChatPickerDialog(self, cached_items=self._cached_dialogs)
+        if dlg.exec():
+            selected = dlg.selected_target()
+            if selected:
+                self.chat_edit.setText(selected)
+        if dlg.items():
+            self._cached_dialogs = dlg.items()
+            self._merge_dialogs_into_history(self._cached_dialogs)
+
+    def _merge_dialogs_into_history(self, items):
+        """Add fetched groups/channels into the history dropdown for quick access."""
+        existing = {
+            self.chat_history_combo.itemData(i)
+            for i in range(self.chat_history_combo.count())
+        }
+        self.chat_history_combo.blockSignals(True)
+        try:
+            for item in items:
+                if item.get("group_cat") != "group":
+                    continue
+                tid = item.get("target_id")
+                if tid and tid not in existing:
+                    label = f"{item.get('title', tid)} [{item.get('kind', '')}]"
+                    self.chat_history_combo.addItem(label, tid)
+                    existing.add(tid)
+        finally:
+            self.chat_history_combo.blockSignals(False)
 
     def _load_settings(self):
         self._loading_settings = True

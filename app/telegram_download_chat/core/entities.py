@@ -180,8 +180,25 @@ class EntitiesMixin:
                 isinstance(identifier, (int, str))
                 and str(identifier).lstrip("-").isdigit()
             ):
+                from telethon import utils as tl_utils
+
                 id_value = int(identifier)
                 self.logger.debug(f"Trying to resolve numeric ID: {id_value}")
+
+                # Fast path: use Telethon's resolve_id to handle -100xxx (Channel),
+                # -xxx (basic Chat), and positive IDs without failing 3 times first.
+                resolved_num = abs(id_value)
+                try:
+                    resolved_id, resolved_cls = tl_utils.resolve_id(id_value)
+                    resolved_num = abs(resolved_id)
+                    entity = await self.client.get_entity(resolved_cls(resolved_id))
+                    self.logger.debug(
+                        f"Successfully resolved via resolve_id as {resolved_cls.__name__}"
+                    )
+                    return entity
+                except Exception as e:
+                    self.logger.debug(f"resolve_id fast path failed: {e}")
+
                 peer_types = [
                     (PeerChannel, "channel/supergroup"),
                     (PeerChat, "basic group"),
@@ -191,7 +208,7 @@ class EntitiesMixin:
                 for peer_cls, peer_type in peer_types:
                     try:
                         self.logger.debug(f"Trying to resolve as {peer_type}...")
-                        entity = await self.client.get_entity(peer_cls(id_value))
+                        entity = await self.client.get_entity(peer_cls(resolved_num))
                         self.logger.debug(f"Successfully resolved as {peer_type}")
                         return entity
                     except (ValueError, TypeError, KeyError, ChatIdInvalidError) as e:
@@ -210,8 +227,9 @@ class EntitiesMixin:
                 try:
                     self.logger.debug("Trying to find entity in dialogs...")
                     async for dialog in self.client.iter_dialogs():
-                        if hasattr(dialog.entity, "id") and dialog.entity.id == abs(
-                            id_value
+                        if hasattr(dialog.entity, "id") and dialog.entity.id in (
+                            abs(id_value),
+                            resolved_num,
                         ):
                             self.logger.debug(
                                 f"Found entity in dialogs: {dialog.entity}"
