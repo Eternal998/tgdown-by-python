@@ -353,7 +353,7 @@ class DownloadTab(QWidget):
         self.split_combo.addItem("不拆分文件", None)
         self.split_combo.addItem("按月拆分", "month")
         self.split_combo.addItem("按年拆分", "year")
-        self.split_combo.addItem("按话题拆分 (Topics)", "topics")
+        self.split_combo.addItem("按话题拆分 (仅论坛话题群)", "topics")
         self.split_combo.setMaximumWidth(180)
 
         sort_split_row = QHBoxLayout()

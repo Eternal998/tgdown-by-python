@@ -933,41 +933,62 @@ async def process_chat_download(
                 raise ValueError("--split topics is incompatible with --subchat")
 
             entity = await downloader.get_entity(chat_identifier)
-            topics_map = await fetch_forum_topics(downloader, entity)
-            grouped = group_messages_by_topic(messages, topics_map)
-            output_path = Path(output_file)
-            ext = output_path.suffix or ".json"
-
-            for key, (title, msgs) in grouped.items():
-                slug = (
-                    GENERAL_KEY
-                    if key == GENERAL_KEY
-                    else slugify_topic(title, int(key))
+            if not getattr(entity, "forum", False):
+                downloader.logger.warning(
+                    "当前频道/群组未开启“话题(Forum)”模式，无法按话题拆分；"
+                    "已自动改为标准合并保存，以保留本次下载的全部消息与媒体文件。"
                 )
-                topic_dir = output_path.parent / slug
-                topic_dirs[key] = topic_dir
-                split_file = topic_dir / f"{topic_stem}{ext}"
                 await save_messages_with_status(
                     downloader,
-                    msgs,
-                    str(split_file),
+                    messages,
+                    output_file,
                     args.sort,
                     args.media,
                     export_html=args.export_html,
                     export_pdf=args.export_pdf,
-                    chat_title=f"{full_chat_title} / {title}",
+                    chat_title=full_chat_title,
                     media_placeholders=args.media_placeholders,
                     html_media_links=args.html_media_links,
                     reactions=args.reactions,
                 )
-                downloader.logger.info(f"Saved {len(msgs)} messages to {split_file}")
-            downloader.logger.info(
-                f"Saved {len(topic_dirs)} topic folders in {output_path.parent}"
-            )
-            # save_messages() cleans up only the per-topic partials; the
-            # chat-level partial created during download is never paired
-            # with a save_messages() call in topic mode, so clear it here.
-            _drop_partial(downloader, output_path)
+            else:
+                topics_map = await fetch_forum_topics(downloader, entity)
+                grouped = group_messages_by_topic(messages, topics_map)
+                output_path = Path(output_file)
+                ext = output_path.suffix or ".json"
+
+                for key, (title, msgs) in grouped.items():
+                    slug = (
+                        GENERAL_KEY
+                        if key == GENERAL_KEY
+                        else slugify_topic(title, int(key))
+                    )
+                    topic_dir = output_path.parent / slug
+                    topic_dirs[key] = topic_dir
+                    split_file = topic_dir / f"{topic_stem}{ext}"
+                    await save_messages_with_status(
+                        downloader,
+                        msgs,
+                        str(split_file),
+                        args.sort,
+                        args.media,
+                        export_html=args.export_html,
+                        export_pdf=args.export_pdf,
+                        chat_title=f"{full_chat_title} / {title}",
+                        media_placeholders=args.media_placeholders,
+                        html_media_links=args.html_media_links,
+                        reactions=args.reactions,
+                    )
+                    downloader.logger.info(
+                        f"Saved {len(msgs)} messages to {split_file}"
+                    )
+                downloader.logger.info(
+                    f"Saved {len(topic_dirs)} topic folders in {output_path.parent}"
+                )
+                # save_messages() cleans up only the per-topic partials; the
+                # chat-level partial created during download is never paired
+                # with a save_messages() call in topic mode, so clear it here.
+                _drop_partial(downloader, output_path)
         elif args.split:
             split_messages = split_messages_by_date(messages, args.split)
             if not split_messages:
