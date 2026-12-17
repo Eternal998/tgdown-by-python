@@ -68,6 +68,7 @@ class DownloadTab(QWidget):
         self._loading_settings = False
         self._debug_enabled = False
         self._stt_enabled = False
+        self._filter_expanded = False
         self._cached_dialogs = []
         self._hot_save_timer = QTimer(self)
         self._hot_save_timer.setSingleShot(True)
@@ -383,14 +384,14 @@ class DownloadTab(QWidget):
         self.from_edit.setDate(self.from_edit.minimumDate())
 
     def _toggle_filter_section(self):
-        visible = not self.settings_widget.isVisible()
-        self._apply_filter_expanded(visible)
+        self._apply_filter_expanded(not self._filter_expanded)
         self._schedule_form_save()
 
     def _apply_filter_expanded(self, visible: bool):
-        self.settings_widget.setVisible(visible)
+        self._filter_expanded = bool(visible)
+        self.settings_widget.setVisible(self._filter_expanded)
         self.filter_toggle_btn.setText(
-            "▼ 范围、日期与高级筛选" if visible else "▶ 范围、日期与高级筛选（点击展开）"
+            "▼ 范围、日期与高级筛选" if self._filter_expanded else "▶ 范围、日期与高级筛选（点击展开）"
         )
 
     def _setup_buttons(self, parent_layout):
@@ -821,7 +822,7 @@ class DownloadTab(QWidget):
                     "comments_limit": self.comments_limit_combo.currentData(),
                     "sort": self.sort_combo.currentData() or "asc",
                     "split": self.split_combo.currentData() or "",
-                    "filter_expanded": self.settings_widget.isVisible(),
+                    "filter_expanded": bool(self._filter_expanded),
                 }
             )
 
