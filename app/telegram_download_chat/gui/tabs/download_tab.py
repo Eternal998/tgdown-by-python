@@ -70,6 +70,10 @@ class DownloadTab(QWidget):
         self._stt_enabled = False
         self._filter_expanded = False
         self._cached_dialogs = []
+        self._id_to_name: Dict[str, str] = {}
+        self._name_to_id: Dict[str, str] = {}
+        self._bound_chat_id: str = ""
+        self._bound_chat_name: str = ""
         self._hot_save_timer = QTimer(self)
         self._hot_save_timer.setSingleShot(True)
         self._hot_save_timer.setInterval(300)
@@ -121,7 +125,7 @@ class DownloadTab(QWidget):
         font = self.chat_edit.font()
         font.setPointSize(max(11, font.pointSize() + 2))
         self.chat_edit.setFont(font)
-        self.chat_edit.setPlaceholderText("输入 @用户名、t.me 链接或频道/群组 ID（如 -100...）")
+        self.chat_edit.setPlaceholderText("显示群组名称，或手动输入 @用户名 / 链接 / ID")
         self.chat_edit.setToolTip(_chat_hint_tooltip())
         self.chat_edit.setMinimumHeight(34)
 
@@ -140,6 +144,10 @@ class DownloadTab(QWidget):
         chat_row.addWidget(self.chat_history_combo)
         chat_row.addWidget(self.pick_chat_btn)
         form.addRow("频道 / 群组:", chat_row)
+
+        self.selected_chat_info_label = QLabel("未选择目标")
+        self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
+        form.addRow("", self.selected_chat_info_label)
 
         self.download_dir_edit = QLineEdit()
         self.download_dir_edit.setPlaceholderText(str(get_downloads_dir()))
@@ -525,6 +533,7 @@ class DownloadTab(QWidget):
         self.download_order_combo.currentIndexChanged.connect(self._schedule_hot_save)
 
         # Auto-save all form & filter selections so nothing is lost on exit
+        self.chat_edit.textChanged.connect(self._on_chat_text_changed)
         for line_edit in (
             self.chat_edit,
             self.download_dir_edit,
@@ -589,28 +598,133 @@ class DownloadTab(QWidget):
             self.hot_status_label.setText("💡 以上速度与顺序参数支持下载中实时热切换")
             self.hot_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
 
+    def _register_chat_mapping(self, target_id: str, title: str):
+        """Register bidirectional ID <-> name lookup (normalizes -100 prefix variants)."""
+        tid = str(target_id or "").strip()
+        name = str(title or "").strip()
+        if not tid or not name:
+            return
+        self._id_to_name[tid] = name
+        if tid.startswith("-100") and len(tid) > 4:
+            self._id_to_name.setdefault(tid[4:], name)
+        elif tid.isdigit():
+            self._id_to_name.setdefault(f"-100{tid}", name)
+        self._name_to_id[name] = tid
+
+    def _lookup_chat_name(self, target_id: str) -> str:
+        tid = str(target_id or "").strip()
+        if not tid:
+            return ""
+        if tid in self._id_to_name:
+            return self._id_to_name[tid]
+        if tid.startswith("-100") and tid[4:] in self._id_to_name:
+            return self._id_to_name[tid[4:]]
+        return ""
+
+    def _resolve_chat_target(self) -> str:
+        """Return the underlying numeric ID / username / URL for the current input."""
+        text = self.chat_edit.text().strip()
+        if not text:
+            return ""
+        if self._bound_chat_id and text == self._bound_chat_name:
+            return self._bound_chat_id
+        if text in self._name_to_id:
+            return self._name_to_id[text]
+        return text
+
+    def _set_selected_chat(self, target_id: str, title: str = ""):
+        """Set selected chat: display readable name in UI while keeping numeric ID underneath."""
+        tid = str(target_id or "").strip()
+        name = str(title or "").strip() or self._lookup_chat_name(tid)
+        if name and tid:
+            self._register_chat_mapping(tid, name)
+            self._bound_chat_id = tid
+            self._bound_chat_name = name
+            self.chat_edit.blockSignals(True)
+            self.chat_edit.setText(name)
+            self.chat_edit.blockSignals(False)
+        else:
+            self._bound_chat_id = ""
+            self._bound_chat_name = ""
+            self.chat_edit.blockSignals(True)
+            self.chat_edit.setText(tid)
+            self.chat_edit.blockSignals(False)
+        self._update_selected_chat_info()
+
+    def _on_chat_text_changed(self, text: str):
+        t = text.strip()
+        if not t:
+            self._bound_chat_id = ""
+            self._bound_chat_name = ""
+        elif self._bound_chat_id and t != self._bound_chat_name:
+            # User typed or pasted something else
+            if t in self._name_to_id:
+                self._bound_chat_id = self._name_to_id[t]
+                self._bound_chat_name = t
+            else:
+                self._bound_chat_id = ""
+                self._bound_chat_name = ""
+        self._update_selected_chat_info()
+
+    def _update_selected_chat_info(self):
+        if not hasattr(self, "selected_chat_info_label"):
+            return
+        text = self.chat_edit.text().strip()
+        if not text:
+            self.selected_chat_info_label.setText(
+                "未选择目标（可输入 @用户名/链接，或点右侧「获取群组列表」直接选群）"
+            )
+            self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
+            return
+        resolved = self._resolve_chat_target()
+        known_name = self._bound_chat_name or self._lookup_chat_name(resolved)
+        if known_name:
+            self.selected_chat_info_label.setText(
+                f"📌 当前已选群组：{known_name}   |   底层编号：{resolved}"
+            )
+            self.selected_chat_info_label.setStyleSheet(
+                "color: #0284c7; font-size: 12px; font-weight: bold;"
+            )
+        else:
+            self.selected_chat_info_label.setText(f"📌 当前目标：{resolved}")
+            self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
+
     def _populate_chat_history(self, config):
         self.chat_history_combo.blockSignals(True)
         try:
             self.chat_history_combo.clear()
             self.chat_history_combo.addItem("历史频道/群组…", "")
+            # Load persisted custom chat_names first, then chats_map
+            form_cfg = config.get("form_settings", {}) or {}
+            saved_names = form_cfg.get("chat_names", {}) or {}
+            if isinstance(saved_names, dict):
+                for cid, title in saved_names.items():
+                    self._register_chat_mapping(str(cid), str(title or ""))
+
             chats_map = config.get("chats_map", {}) or {}
             if isinstance(chats_map, dict):
                 for cid, title in chats_map.items():
                     cid_str = str(cid).strip()
                     title_str = str(title or "").strip()
-                    label = f"{title_str} ({cid_str})" if title_str else cid_str
                     target = cid_str if cid_str.startswith("-") else f"-100{cid_str}"
-                    self.chat_history_combo.addItem(label, target)
+                    if title_str:
+                        self._register_chat_mapping(target, title_str)
+                    label = f"{title_str} ({target})" if title_str else target
+                    self.chat_history_combo.addItem(label, (target, title_str))
         finally:
             self.chat_history_combo.blockSignals(False)
 
     def _on_history_selected(self, index: int):
         if self._loading_settings or index <= 0:
             return
-        target = self.chat_history_combo.itemData(index)
-        if target:
-            self.chat_edit.setText(str(target))
+        data = self.chat_history_combo.itemData(index)
+        if isinstance(data, tuple) and len(data) == 2:
+            target, title = data
+            self._set_selected_chat(target, title)
+            self._schedule_form_save()
+        elif data:
+            self._set_selected_chat(str(data))
+            self._schedule_form_save()
 
     def _open_chat_picker(self):
         """Open dialog to browse and pick any joined Telegram group/channel."""
@@ -624,32 +738,41 @@ class DownloadTab(QWidget):
         from ..widgets.chat_picker_dialog import ChatPickerDialog
 
         dlg = ChatPickerDialog(self, cached_items=self._cached_dialogs)
-        if dlg.exec():
-            selected = dlg.selected_target()
-            if selected:
-                self.chat_edit.setText(selected)
         if dlg.items():
             self._cached_dialogs = dlg.items()
             self._merge_dialogs_into_history(self._cached_dialogs)
+        if dlg.exec():
+            if dlg.items():
+                self._cached_dialogs = dlg.items()
+                self._merge_dialogs_into_history(self._cached_dialogs)
+            selected = dlg.selected_target()
+            title = dlg.selected_title() or ""
+            if selected:
+                self._set_selected_chat(selected, title)
+                self._save_settings()
 
     def _merge_dialogs_into_history(self, items):
-        """Add fetched groups/channels into the history dropdown for quick access."""
-        existing = {
-            self.chat_history_combo.itemData(i)
-            for i in range(self.chat_history_combo.count())
-        }
+        """Add fetched groups/channels into the history dropdown and name cache."""
+        existing = set()
+        for i in range(self.chat_history_combo.count()):
+            d = self.chat_history_combo.itemData(i)
+            existing.add(d[0] if isinstance(d, tuple) else d)
         self.chat_history_combo.blockSignals(True)
         try:
             for item in items:
+                tid = item.get("target_id")
+                title = str(item.get("title") or "").strip()
+                if tid and title:
+                    self._register_chat_mapping(tid, title)
                 if item.get("group_cat") != "group":
                     continue
-                tid = item.get("target_id")
                 if tid and tid not in existing:
-                    label = f"{item.get('title', tid)} [{item.get('kind', '')}]"
-                    self.chat_history_combo.addItem(label, tid)
+                    label = f"{title or tid} [{item.get('kind', '')}]"
+                    self.chat_history_combo.addItem(label, (tid, title))
                     existing.add(tid)
         finally:
             self.chat_history_combo.blockSignals(False)
+        self._update_selected_chat_info()
 
     def _load_settings(self):
         self._loading_settings = True
@@ -721,7 +844,9 @@ class DownloadTab(QWidget):
                     logging.warning(f"Failed to parse until date: {e}")
 
             if "chat" in settings:
-                self.chat_edit.setText(settings["chat"])
+                self._set_selected_chat(settings["chat"])
+            else:
+                self._update_selected_chat_info()
 
             if "subchat" in settings:
                 self.subchat_edit.setText(settings["subchat"])
@@ -794,9 +919,19 @@ class DownloadTab(QWidget):
             config.set("settings", app_settings)
 
             settings = config.get("form_settings", {}) or {}
+            saved_names = dict(settings.get("chat_names", {}) or {})
+            for k, v in self._id_to_name.items():
+                # Store canonical IDs (negative or explicit) cleanly
+                if k.startswith("-") and v:
+                    saved_names[k] = v
+            resolved_chat = self._resolve_chat_target()
+            if resolved_chat and self._bound_chat_name:
+                saved_names[resolved_chat] = self._bound_chat_name
+
             settings.update(
                 {
-                    "chat": self.chat_edit.text().strip(),
+                    "chat": resolved_chat,
+                    "chat_names": saved_names,
                     "output": self.output_edit.text().strip(),
                     "limit": self.limit_spin.value(),
                     "from_date": (
@@ -880,7 +1015,7 @@ class DownloadTab(QWidget):
     def start_download(self):
         self._save_settings()
 
-        chat = self.chat_edit.text().strip()
+        chat = self._resolve_chat_target()
         if not chat:
             QMessageBox.warning(
                 self, "提示", "请输入要下载的频道/群组 ID、@用户名 或链接。"
@@ -1026,7 +1161,7 @@ class DownloadTab(QWidget):
         self.loading_label.setText("")
 
     def save_settings(self, settings: Dict[str, Any]):
-        settings["chat"] = self.chat_edit.text()
+        settings["chat"] = self._resolve_chat_target()
         settings["output"] = self.output_edit.text()
         settings["limit"] = self.limit_spin.value()
         settings["from_date"] = (
@@ -1054,7 +1189,11 @@ class DownloadTab(QWidget):
         settings["split"] = self.split_combo.currentData() or ""
 
     def load_settings(self, settings: Dict[str, Any]):
-        self.chat_edit.setText(settings.get("chat", ""))
+        saved_names = settings.get("chat_names", {}) or {}
+        if isinstance(saved_names, dict):
+            for cid, title in saved_names.items():
+                self._register_chat_mapping(str(cid), str(title or ""))
+        self._set_selected_chat(settings.get("chat", ""))
         self.output_edit.setText(settings.get("output", ""))
         self.limit_spin.setValue(int(settings.get("limit", 0)))
 

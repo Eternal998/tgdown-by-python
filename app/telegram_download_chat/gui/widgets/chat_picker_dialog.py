@@ -145,6 +145,7 @@ class ChatPickerDialog(QDialog):
         self.resize(760, 500)
         self._items: List[Dict[str, Any]] = list(cached_items or [])
         self._selected_target: Optional[str] = None
+        self._selected_title: Optional[str] = None
         self._worker: Optional[FetchDialogsThread] = None
         self._setup_ui()
 
@@ -156,6 +157,9 @@ class ChatPickerDialog(QDialog):
 
     def selected_target(self) -> Optional[str]:
         return self._selected_target
+
+    def selected_title(self) -> Optional[str]:
+        return self._selected_title
 
     def items(self) -> List[Dict[str, Any]]:
         return list(self._items)
@@ -316,6 +320,7 @@ class ChatPickerDialog(QDialog):
         item = self.table.item(row, 0)
         if item:
             self._selected_target = item.data(Qt.UserRole)
+            self._selected_title = item.text()
             self.accept()
 
     def closeEvent(self, event):
