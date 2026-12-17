@@ -4,7 +4,10 @@ from typing import Dict, Optional
 from ..partial import PartialDownloadManager
 from .auth import AuthMixin
 from .config import ConfigMixin
+from .crypto_accel import enable_native_aes
 from .download import DownloadMixin
+
+enable_native_aes()
 from .entities import EntitiesMixin
 from .media import MediaMixin
 from .messages import MessagesMixin

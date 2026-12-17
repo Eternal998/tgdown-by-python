@@ -176,8 +176,15 @@ class AuthMixin:
         self.logger.info(f"Successfully connected as {me.username or me.phone}")
 
     async def close(self) -> None:
-        if self.client and self.client.is_connected():
-            await self.client.disconnect()
+        if self.client:
+            try:
+                from .fast_download import close_client_pool
+
+                await close_client_pool(self.client)
+            except Exception:
+                pass
+            if self.client.is_connected():
+                await self.client.disconnect()
             self.client = None
 
     async def list_folders(self):

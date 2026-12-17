@@ -9,6 +9,10 @@ from urllib.parse import unquote, urlparse
 from urllib.request import getproxies
 
 from telethon import TelegramClient
+
+from .crypto_accel import enable_native_aes
+
+enable_native_aes()
 from telethon.errors import (
     FloodWaitError,
     PhoneCodeEmptyError,

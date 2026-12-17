@@ -1018,6 +1018,13 @@ class MediaMixin:
         self._target_concurrency = new_conc
         if old_conc is not None and old_conc != new_conc:
             self.logger.info("热更新并发文件数: %d -> %d", old_conc, new_conc)
+            try:
+                from .fast_download import _get_client_pool
+
+                if getattr(self, "client", None) is not None:
+                    _get_client_pool(self.client).set_expected_concurrency(new_conc)
+            except Exception:
+                pass
             cond = getattr(self, "_concurrency_cond", None)
             if cond is not None:
                 async def _notify():
@@ -1136,13 +1143,25 @@ class MediaMixin:
         self._last_hot_check = 0.0
         self._concurrency_cond = asyncio.Condition()
         self._reload_hot_settings(force=True)
+        try:
+            from .fast_download import _get_client_pool
+
+            if self.client is not None:
+                _get_client_pool(self.client).set_expected_concurrency(
+                    self._target_concurrency
+                )
+        except Exception:
+            pass
         connections = self._current_connections
         if enabled and connections > 1:
+            from .crypto_accel import active_aes_backend
+
             self.logger.info(
-                "Downloading media attachments (concurrency=%d, threads=%d, order=%s)...",
+                "Downloading media attachments (concurrency=%d, threads=%d, order=%s, crypto=%s)...",
                 self._target_concurrency,
                 connections,
                 self._download_order,
+                active_aes_backend(),
             )
         else:
             self.logger.info("Downloading media attachments...")
