@@ -73,6 +73,11 @@ class DownloadTab(QWidget):
         self._hot_save_timer.setSingleShot(True)
         self._hot_save_timer.setInterval(300)
         self._hot_save_timer.timeout.connect(self._save_hot_settings)
+
+        self._form_save_timer = QTimer(self)
+        self._form_save_timer.setSingleShot(True)
+        self._form_save_timer.setInterval(400)
+        self._form_save_timer.timeout.connect(self._save_settings)
         self._setup_ui()
         self._connect_signals()
         self._load_settings()
@@ -379,6 +384,10 @@ class DownloadTab(QWidget):
 
     def _toggle_filter_section(self):
         visible = not self.settings_widget.isVisible()
+        self._apply_filter_expanded(visible)
+        self._schedule_form_save()
+
+    def _apply_filter_expanded(self, visible: bool):
         self.settings_widget.setVisible(visible)
         self.filter_toggle_btn.setText(
             "▼ 范围、日期与高级筛选" if visible else "▶ 范围、日期与高级筛选（点击展开）"
@@ -513,6 +522,36 @@ class DownloadTab(QWidget):
         self.parallel_conn_spin.valueChanged.connect(self._schedule_hot_save)
         self.parallel_threshold_spin.valueChanged.connect(self._schedule_hot_save)
         self.download_order_combo.currentIndexChanged.connect(self._schedule_hot_save)
+
+        # Auto-save all form & filter selections so nothing is lost on exit
+        for line_edit in (
+            self.chat_edit,
+            self.download_dir_edit,
+            self.output_edit,
+            self.subchat_edit,
+            self.user_edit,
+        ):
+            line_edit.textChanged.connect(self._schedule_form_save)
+        self.limit_spin.valueChanged.connect(self._schedule_form_save)
+        self.last_days_spin.valueChanged.connect(self._schedule_form_save)
+        self.until_edit.dateChanged.connect(self._schedule_form_save)
+        self.from_edit.dateChanged.connect(self._schedule_form_save)
+        self.sort_combo.currentIndexChanged.connect(self._schedule_form_save)
+        self.split_combo.currentIndexChanged.connect(self._schedule_form_save)
+        self.comments_limit_combo.currentIndexChanged.connect(self._schedule_form_save)
+        for chk in (
+            self.media_chk,
+            self.comments_chk,
+            self.html_chk,
+            self.pdf_chk,
+            self.overwrite_chk,
+        ):
+            chk.toggled.connect(self._schedule_form_save)
+
+    def _schedule_form_save(self, *_args):
+        if self._loading_settings:
+            return
+        self._form_save_timer.start()
 
     def _schedule_hot_save(self, *_args):
         if self._loading_settings:
@@ -723,6 +762,8 @@ class DownloadTab(QWidget):
             if split_index >= 0:
                 self.split_combo.setCurrentIndex(split_index)
 
+            self._apply_filter_expanded(bool(settings.get("filter_expanded", False)))
+
         except Exception as e:
             logging.error(f"Error loading settings: {e}", exc_info=True)
         finally:
@@ -780,6 +821,7 @@ class DownloadTab(QWidget):
                     "comments_limit": self.comments_limit_combo.currentData(),
                     "sort": self.sort_combo.currentData() or "asc",
                     "split": self.split_combo.currentData() or "",
+                    "filter_expanded": self.settings_widget.isVisible(),
                 }
             )
 

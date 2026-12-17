@@ -280,9 +280,12 @@ class MainWindow(QMainWindow):
             # Continue with default settings
 
     def _save_settings(self):
-        """Save settings to config."""
+        """Save download tab & window settings to config."""
         try:
-            self._load_settings()  # Save window geometry and state
+            if hasattr(self, "download_tab") and hasattr(self.download_tab, "_save_settings"):
+                self.download_tab._save_settings()
+
+            self.config.load()  # Reload fresh config (preserving form & hot settings)
             geometry = self.saveGeometry()
             state = self.saveState()
 
