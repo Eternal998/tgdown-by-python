@@ -1,6 +1,7 @@
 """Media download functionality for Telegram messages."""
 
 import asyncio
+from collections import deque
 import json
 import os
 import time
@@ -1058,6 +1059,7 @@ class MediaMixin:
         old_order = getattr(self, "_download_order", None)
         self._download_order = new_order
         if old_order is not None and old_order != new_order:
+            self._order_dirty = True
             self.logger.info("热更新下载顺序: %s -> %s", old_order, new_order)
 
     def _extract_binary_object(
@@ -1139,6 +1141,7 @@ class MediaMixin:
         self._threads_lock = asyncio.Lock()
         self._target_concurrency = 8
         self._download_order = "images_first"
+        self._order_dirty = False
         self._last_cfg_mtime = None
         self._last_hot_check = 0.0
         self._concurrency_cond = asyncio.Condition()
@@ -1171,82 +1174,169 @@ class MediaMixin:
                 msg.get("media") if isinstance(msg, dict) else None
             )
 
-        def _is_downloadable(msg: Any) -> bool:
-            media = _msg_media(msg)
-            return bool(media) and self.get_filename(media) is not None
+        def _msg_id_str(msg: Any) -> str:
+            return str(
+                getattr(msg, "id", None)
+                or (msg.get("id") if isinstance(msg, dict) else None)
+                or ""
+            )
 
-        media_messages = [msg for msg in messages if _is_downloadable(msg)]
+        def _scan_existing_attachments(root: Path) -> Dict[str, Dict[str, int]]:
+            """Scan existing attachments/<category>/<file> sizes via os.scandir in one fast pass."""
+            existing: Dict[str, Dict[str, int]] = {}
+            if not root.is_dir():
+                return existing
+            try:
+                with os.scandir(root) as cat_entries:
+                    for cat_entry in cat_entries:
+                        if not cat_entry.is_dir(follow_symlinks=False):
+                            continue
+                        cat_key = os.path.normcase(cat_entry.name)
+                        file_map: Dict[str, int] = {}
+                        try:
+                            with os.scandir(cat_entry.path) as file_entries:
+                                for fe in file_entries:
+                                    if not fe.is_file(follow_symlinks=False):
+                                        continue
+                                    name = fe.name
+                                    if name.endswith(".part") or name.endswith(".part.meta"):
+                                        continue
+                                    try:
+                                        sz = fe.stat(follow_symlinks=False).st_size
+                                    except OSError:
+                                        continue
+                                    if sz > 0:
+                                        file_map[os.path.normcase(name)] = sz
+                        except OSError:
+                            continue
+                        if file_map:
+                            existing[cat_key] = file_map
+            except OSError:
+                pass
+            return existing
 
-        # Precompute item metadata so priority sorting can run dynamically on hot updates
-        pending: List[Tuple[int, str, int, Any]] = []
+        existing_on_disk = _scan_existing_attachments(attachments_dir)
+
+        results: Dict[str, str] = {}
+        raw_pending: List[Tuple[int, str, int, Any]] = []
         known_sizes: Dict[str, int] = {}
-        total_media_bytes = 0
-        for idx, msg in enumerate(media_messages):
+        cached_count = 0
+        cached_bytes = 0
+        pending_est_bytes = 0
+        downloadable_count = 0
+
+        for idx, msg in enumerate(messages):
             media = _msg_media(msg)
-            cat = self._get_media_category(media) if media else _CAT_OTHER
-            _, fsize = self._extract_binary_object(media) if media else (None, None)
-            if isinstance(fsize, int) and fsize > 0:
-                size_val = fsize
-                total_media_bytes += fsize
-                mid = str(
-                    getattr(msg, "id", None)
-                    or (msg.get("id") if isinstance(msg, dict) else None)
-                    or ""
-                )
-                if mid:
-                    known_sizes[mid] = fsize
+            if not media:
+                continue
+            filename = self.get_filename(media)
+            if filename is None:
+                continue
+            downloadable_count += 1
+            msg_id = _msg_id_str(msg)
+            cat = self._get_media_category(media)
+            _, fsize = self._extract_binary_object(media)
+            est_size = int(fsize) if isinstance(fsize, int) and fsize > 0 else 0
+
+            disk_size = None
+            if msg_id:
+                fname_key = os.path.normcase(f"{msg_id}_{filename}")
+                disk_size = existing_on_disk.get(os.path.normcase(cat), {}).get(fname_key)
+
+            if msg_id and disk_size is not None and disk_size > 0:
+                results[msg_id] = f"{cat}/{msg_id}_{filename}"
+                self._media_stats.cached_files += 1
+                self._media_stats.cached_bytes += disk_size
+                cached_count += 1
+                cached_bytes += disk_size
+                continue
+
+            if est_size > 0:
+                size_val = est_size
+                pending_est_bytes += est_size
+                if msg_id:
+                    known_sizes[msg_id] = est_size
             else:
                 size_val = 10**12
-            pending.append((idx, cat, size_val, msg))
+            raw_pending.append((idx, cat, size_val, msg))
 
+        def _sort_key(item: Tuple[int, str, int, Any], order: str) -> Tuple[Any, ...]:
+            orig_idx, cat, size_val, _m = item
+            if order == "images_first":
+                tier = (
+                    0
+                    if cat in (_CAT_IMAGES, _CAT_STICKERS)
+                    else (2 if cat == _CAT_VIDEOS else 1)
+                )
+                return (tier, size_val, orig_idx)
+            if order == "small_first":
+                return (size_val, orig_idx)
+            if order == "videos_first":
+                tier = 0 if cat == _CAT_VIDEOS else 1
+                return (tier, orig_idx)
+            return (orig_idx,)
+
+        def _build_pending_queue(
+            items: Union[List[Tuple[int, str, int, Any]], deque],
+            order: str,
+        ) -> deque:
+            if order == "default":
+                return deque(sorted(items, key=lambda it: it[0]))
+            return deque(sorted(items, key=lambda it: _sort_key(it, order)))
+
+        pending: deque = _build_pending_queue(
+            raw_pending, getattr(self, "_download_order", "images_first")
+        )
+        self._order_dirty = False
+
+        total_media_bytes = cached_bytes + pending_est_bytes
         self._total_media_bytes = total_media_bytes
-        self._completed_media_bytes = 0
+        self._completed_media_bytes = cached_bytes
         self._inflight_bytes = {}
         self._inflight_meta = {}
 
-        def _pick_next_index() -> int:
-            order = getattr(self, "_download_order", "images_first")
-            if order == "default":
-                return 0
-            best_i = 0
-            best_key = None
-            for i, (orig_idx, cat, size_val, _m) in enumerate(pending):
-                if order == "images_first":
-                    tier = 0 if cat in (_CAT_IMAGES, _CAT_STICKERS) else (2 if cat == _CAT_VIDEOS else 1)
-                    key = (tier, size_val, orig_idx)
-                elif order == "small_first":
-                    key = (size_val, orig_idx)
-                elif order == "videos_first":
-                    tier = 0 if cat == _CAT_VIDEOS else 1
-                    key = (tier, orig_idx)
-                else:
-                    key = (orig_idx,)
-                if best_key is None or key < best_key:
-                    best_key = key
-                    best_i = i
-            return best_i
-
-        results: Dict[str, str] = {}
-        total = len(pending)
-        completed = 0
+        total = downloadable_count
+        completed = cached_count
+        remaining_initial = len(pending)
         active_downloads = 0
-        log_interval = max(1, min(50, total // 10)) if total else 1
+        log_interval = max(1, min(50, remaining_initial // 10)) if remaining_initial else 1
+
+        if cached_count > 0:
+            self.logger.info(
+                "快速预检完成: 本地已存在 %d 个文件 (%.1f MB) 已跳过，待下载 %d 个文件 (约 %.1f MB)",
+                cached_count,
+                cached_bytes / _BYTES_PER_MB,
+                remaining_initial,
+                pending_est_bytes / _BYTES_PER_MB,
+            )
 
         if total > 0:
             emit_progress(
                 {
                     "type": "media",
-                    "current": 0,
+                    "current": completed,
                     "total": total,
                     "file": "",
-                    "downloaded_bytes": 0,
+                    "downloaded_bytes": cached_bytes,
                     "total_bytes": total_media_bytes,
                 },
                 sink=getattr(self, "_progress_sink", None),
             )
 
+        if not pending:
+            window = self._download_window
+            self._media_stats.elapsed_seconds = window[1] - window[0] if window else 0.0
+            if self._media_stats.total_files or self._media_stats.failed_files:
+                self.logger.info(self._media_stats.summary_line())
+            emit_progress(
+                self._media_stats.to_event(),
+                sink=getattr(self, "_progress_sink", None),
+            )
+            self._media_comment_pass = False
+            return results
+
         async def _worker() -> None:
-            nonlocal completed, active_downloads
+            nonlocal completed, active_downloads, pending
             while not self._stop_requested:
                 self._reload_hot_settings()
                 async with self._concurrency_cond:
@@ -1266,8 +1356,13 @@ class MediaMixin:
                     if self._stop_requested or not pending:
                         return
 
-                    pick_idx = _pick_next_index()
-                    _orig_idx, _cat, _sz, msg = pending.pop(pick_idx)
+                    if self._order_dirty:
+                        pending = _build_pending_queue(
+                            pending, getattr(self, "_download_order", "images_first")
+                        )
+                        self._order_dirty = False
+
+                    _orig_idx, _cat, _sz, msg = pending.popleft()
                     active_downloads += 1
 
                 msg_id = str(
@@ -1341,7 +1436,7 @@ class MediaMixin:
                         active_downloads = max(0, active_downloads - 1)
                         self._concurrency_cond.notify_all()
 
-        max_workers = min(16, max(1, total))
+        max_workers = min(16, max(1, remaining_initial))
         tasks = [asyncio.create_task(_worker()) for _ in range(max_workers)]
 
         async def _cancel_watchdog() -> None:
