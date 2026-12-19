@@ -18,6 +18,10 @@ from telegram_download_chat.core.comments import (
     download_post_comments,
     get_linked_discussion,
 )
+from telegram_download_chat.core.completion import (
+    inspect_chat_completion,
+    save_download_status,
+)
 from telegram_download_chat.core.stt import TranscriptCache, transcribe_messages
 from telegram_download_chat.core.topics import (
     GENERAL_KEY,
@@ -1159,6 +1163,74 @@ async def process_chat_download(
             pdf_path = Path(output_file).with_suffix(".pdf")
             if pdf_path.exists():
                 result["result_pdf"] = str(pdf_path)
+
+    # Persist local completion manifest so GUI can check whether all selected items finished.
+    try:
+        failures = getattr(downloader, "_media_failures", None) or {}
+        comment_media_failed = sum(
+            1 for key in failures if isinstance(key, tuple) and len(key) >= 2 and key[1]
+        )
+        post_media_failed = max(0, len(failures) - comment_media_failed)
+        comments_count = sum(
+            1
+            for m in messages
+            if isinstance(m, dict) and m.get("comment_of") is not None
+        )
+        posts_count = sum(
+            1
+            for m in messages
+            if not (
+                isinstance(m, dict)
+                and (m.get("comment_of") is not None or m.get("cited_outside_window"))
+            )
+        )
+        status_opts = {
+            "media": bool(args.media),
+            "comments": bool(args.comments),
+            "comments_limit": args.comments_limit,
+            "html": bool(args.export_html),
+            "pdf": bool(args.export_pdf),
+            "limit": int(args.limit or 0),
+            "last_days": int(args.last_days or 0),
+            "min_date": getattr(args, "until", None) or "",
+            "max_date": getattr(args, "from_date", None) or "",
+            "subchat": getattr(args, "subchat", None) or "",
+            "user": getattr(args, "user", None) or "",
+            "split": getattr(args, "split", None) or "",
+        }
+        if topic_dirs:
+            eff_split = "topics"
+        elif args.split == "topics" and not getattr(entity, "forum", False):
+            eff_split = ""
+        else:
+            eff_split = str(getattr(args, "split", None) or "")
+
+        chat_dir_path = Path(output_file).parent
+        save_download_status(
+            chat_dir_path,
+            chat_id=getattr(entity, "id", chat_identifier),
+            chat_title=full_chat_title,
+            stopped=bool(getattr(downloader, "_stop_requested", False)),
+            messages_total=len(messages),
+            posts_count=posts_count,
+            comments_count=comments_count,
+            options=status_opts,
+            media_failed_count=post_media_failed,
+            comment_media_failed_count=comment_media_failed,
+            effective_split=eff_split,
+        )
+        verdict = inspect_chat_completion(
+            output_dir,
+            str(chat_identifier),
+            status_opts,
+            chat_name=safe_chat_name,
+            output_file=args.output or "",
+        )
+        downloader.logger.info(f"下载完整性核验: {verdict['headline']}")
+        result["completion"] = verdict
+    except Exception as exc:
+        downloader.logger.debug(f"Failed to persist download status manifest: {exc}")
+
     return result
 
 

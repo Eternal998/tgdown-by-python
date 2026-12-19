@@ -643,6 +643,11 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage("下载已完成", 5000)
             self.log_viewer.append("\n全部下载完成！")
 
+        if hasattr(self, "download_tab") and hasattr(
+            self.download_tab, "refresh_completion_status"
+        ):
+            self.download_tab.refresh_completion_status(force=True)
+
         # Clear worker reference
         self.worker_thread = None
 

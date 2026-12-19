@@ -2,6 +2,7 @@
 
 import logging
 from pathlib import Path
+import threading
 from typing import Any, Dict
 
 from PySide6.QtCore import QDate, QPropertyAnimation, Qt, QTimer, QUrl, Signal
@@ -62,6 +63,7 @@ class DownloadTab(QWidget):
 
     download_started = Signal(list, str)  # cmd_args, output_dir
     download_stopped = Signal()
+    completion_checked = Signal(int, dict)  # seq, verdict dict
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -74,6 +76,7 @@ class DownloadTab(QWidget):
         self._name_to_id: Dict[str, str] = {}
         self._bound_chat_id: str = ""
         self._bound_chat_name: str = ""
+        self._completion_seq = 0
         self._hot_save_timer = QTimer(self)
         self._hot_save_timer.setSingleShot(True)
         self._hot_save_timer.setInterval(300)
@@ -83,6 +86,13 @@ class DownloadTab(QWidget):
         self._form_save_timer.setSingleShot(True)
         self._form_save_timer.setInterval(400)
         self._form_save_timer.timeout.connect(self._save_settings)
+
+        self._completion_timer = QTimer(self)
+        self._completion_timer.setSingleShot(True)
+        self._completion_timer.setInterval(200)
+        self._completion_timer.timeout.connect(self.refresh_completion_status)
+
+        self.completion_checked.connect(self._on_completion_checked)
         self._setup_ui()
         self._connect_signals()
         self._load_settings()
@@ -148,6 +158,25 @@ class DownloadTab(QWidget):
         self.selected_chat_info_label = QLabel("未选择目标")
         self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
         form.addRow("", self.selected_chat_info_label)
+
+        self.completion_status_label = QLabel("⏳ 等待选择目标…")
+        self.completion_status_label.setWordWrap(True)
+        self.completion_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
+
+        self.check_completion_btn = QPushButton("🔍 核验完成度")
+        self.check_completion_btn.setMaximumWidth(115)
+        self.check_completion_btn.setToolTip(
+            "检查当前聊天的本地下载目录、消息、断点 (.part) 及所有已勾选项是否完整下载完毕"
+        )
+        self.check_completion_btn.clicked.connect(
+            lambda: self.refresh_completion_status(force=True)
+        )
+
+        comp_row = QHBoxLayout()
+        comp_row.setSpacing(6)
+        comp_row.addWidget(self.completion_status_label, 1)
+        comp_row.addWidget(self.check_completion_btn, 0, Qt.AlignTop)
+        form.addRow("完成状态:", comp_row)
 
         self.download_dir_edit = QLineEdit()
         self.download_dir_edit.setPlaceholderText(str(get_downloads_dir()))
@@ -562,6 +591,114 @@ class DownloadTab(QWidget):
         if self._loading_settings:
             return
         self._form_save_timer.start()
+        self._schedule_completion_check()
+
+    def _schedule_completion_check(self, *_args):
+        if self._loading_settings:
+            return
+        self._completion_timer.start()
+
+    def _collect_completion_options(self) -> Dict[str, Any]:
+        return {
+            "media": self.media_chk.isChecked(),
+            "comments": self.comments_chk.isChecked(),
+            "comments_limit": self.comments_limit_combo.currentData(),
+            "html": self.html_chk.isChecked(),
+            "pdf": self.pdf_chk.isChecked(),
+            "limit": self.limit_spin.value(),
+            "last_days": self.last_days_spin.value(),
+            "min_date": (
+                self.until_edit.date().toString("yyyy-MM-dd")
+                if self._is_date_set(self.until_edit)
+                else ""
+            ),
+            "max_date": (
+                self.from_edit.date().toString("yyyy-MM-dd")
+                if self._is_date_set(self.from_edit)
+                else ""
+            ),
+            "subchat": self.subchat_edit.text().strip(),
+            "user": self.user_edit.text().strip(),
+            "split": self.split_combo.currentData() or "",
+        }
+
+    def refresh_completion_status(self, force: bool = False, sync: bool = False):
+        """Check locally whether all checked options for the selected chat are complete."""
+        from telegram_download_chat.core.completion import inspect_chat_completion
+
+        self._completion_seq += 1
+        seq = self._completion_seq
+        base_dir = self._current_download_dir()
+        target = self._resolve_chat_target()
+        known_name = self._bound_chat_name or self._lookup_chat_name(target)
+        opts = self._collect_completion_options()
+        out_file = self.output_edit.text().strip()
+
+        if force and hasattr(self, "completion_status_label"):
+            self.completion_status_label.setText("⏳ 正在核验本地文件与已勾选项…")
+            self.completion_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
+
+        if sync:
+            res = inspect_chat_completion(
+                base_dir,
+                target,
+                opts,
+                chat_name=known_name,
+                output_file=out_file,
+            )
+            self._on_completion_checked(seq, res)
+            return
+
+        def _bg():
+            try:
+                res = inspect_chat_completion(
+                    base_dir,
+                    target,
+                    opts,
+                    chat_name=known_name,
+                    output_file=out_file,
+                )
+            except Exception as exc:
+                res = {
+                    "state": "not_started",
+                    "headline": f"核验异常: {exc}",
+                    "issues": [],
+                    "done_parts": [],
+                    "chat_dir": "",
+                }
+            self.completion_checked.emit(seq, res)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_completion_checked(self, seq: int, result: Dict[str, Any]):
+        if seq != self._completion_seq or not hasattr(self, "completion_status_label"):
+            return
+        state = result.get("state", "idle")
+        headline = str(result.get("headline") or "")
+        issues = result.get("issues") or []
+        done_parts = result.get("done_parts") or []
+        chat_dir = str(result.get("chat_dir") or "")
+
+        self.completion_status_label.setText(headline)
+        if state == "complete":
+            self.completion_status_label.setStyleSheet(
+                "color: #15803d; font-size: 12px; font-weight: bold;"
+            )
+        elif state == "incomplete":
+            self.completion_status_label.setStyleSheet(
+                "color: #d97706; font-size: 12px; font-weight: bold;"
+            )
+        else:
+            self.completion_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
+
+        tip_lines = []
+        if chat_dir:
+            tip_lines.append(f"本地目录: {chat_dir}")
+        if done_parts:
+            tip_lines.append("已完成: " + " | ".join(done_parts))
+        if issues:
+            tip_lines.append("未完成项:\n" + "\n".join(f"• {x}" for x in issues))
+        self.completion_status_label.setToolTip("\n\n".join(tip_lines))
 
     def _schedule_hot_save(self, *_args):
         if self._loading_settings:
@@ -650,6 +787,7 @@ class DownloadTab(QWidget):
             self.chat_edit.setText(tid)
             self.chat_edit.blockSignals(False)
         self._update_selected_chat_info()
+        self._schedule_completion_check()
 
     def _on_chat_text_changed(self, text: str):
         t = text.strip()
@@ -665,6 +803,7 @@ class DownloadTab(QWidget):
                 self._bound_chat_id = ""
                 self._bound_chat_name = ""
         self._update_selected_chat_info()
+        self._schedule_completion_check()
 
     def _update_selected_chat_info(self):
         if not hasattr(self, "selected_chat_info_label"):
@@ -894,6 +1033,7 @@ class DownloadTab(QWidget):
             logging.error(f"Error loading settings: {e}", exc_info=True)
         finally:
             self._loading_settings = False
+            self._schedule_completion_check()
 
     def _save_settings(self):
         try:
