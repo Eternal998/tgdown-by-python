@@ -144,11 +144,11 @@ def enable_native_aes() -> bool:
                     n = len(cipher_text)
                     if n == 0:
                         return b""
-                    if not isinstance(cipher_text, (bytes, bytearray)):
+                    if not isinstance(cipher_text, bytes):
                         cipher_text = bytes(cipher_text)
-                    if not isinstance(key, (bytes, bytearray)):
+                    if not isinstance(key, bytes):
                         key = bytes(key)
-                    if not isinstance(iv, (bytes, bytearray)):
+                    if not isinstance(iv, bytes):
                         iv = bytes(iv)
 
                     aes_key = _AES_KEY()
@@ -168,7 +168,7 @@ def enable_native_aes() -> bool:
                     return out_buf.raw
 
                 def _encrypt_ige(plain_text: bytes, key: bytes, iv: bytes) -> bytes:
-                    if not isinstance(plain_text, (bytes, bytearray)):
+                    if not isinstance(plain_text, bytes):
                         plain_text = bytes(plain_text)
                     padding = len(plain_text) % 16
                     if padding:
@@ -176,9 +176,9 @@ def enable_native_aes() -> bool:
                     n = len(plain_text)
                     if n == 0:
                         return b""
-                    if not isinstance(key, (bytes, bytearray)):
+                    if not isinstance(key, bytes):
                         key = bytes(key)
-                    if not isinstance(iv, (bytes, bytearray)):
+                    if not isinstance(iv, bytes):
                         iv = bytes(iv)
 
                     aes_key = _AES_KEY()

@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -294,83 +295,95 @@ class MessagesMixin:
     ) -> int:
         saved = 0
         txt_path.parent.mkdir(parents=True, exist_ok=True)
-        txt_path.write_text("", encoding="utf-8")  # Truncate for fresh overwrite
+        tmp_txt = txt_path.with_name(f"{txt_path.name}.tmp")
 
         ordered_messages = self.prepare_messages_for_txt(messages, sort_order)
 
-        for msg in ordered_messages:
-            try:
-                date_str = msg.get("date", "")
-                if date_str:
-                    try:
-                        dt = datetime.fromisoformat(
-                            str(date_str).replace("Z", "+00:00")
-                        )
-                        date_fmt = dt.strftime("%Y-%m-%d %H:%M:%S")
-                    except (ValueError, TypeError):
-                        date_fmt = ""
-                else:
-                    date_fmt = ""
-
-                # Prefer the name already resolved in save_messages (which knows
-                # how to name channel posts); fall back to user resolution for
-                # messages passed straight into the TXT path (e.g. conversions).
-                sender_name = msg.get("user_display_name") or ""
-                if not sender_name:
-                    sender_id = self._get_sender_id(msg)
-                    if sender_id:
-                        sender_name = await self._get_user_display_name(sender_id)
-
-                text = msg.get("text", "")
-                if not text and "message" in msg:
-                    text = msg["message"]
-
-                if media_placeholders:
-                    placeholder = self._get_media_placeholder(msg.get("media"))
-                    if placeholder:
-                        if text:
-                            text = f"{text}\n{placeholder}"
-                        else:
-                            text = placeholder
-
-                transcript = msg.get("transcript")
-                if transcript:
-                    stt_line = f"[stt] {transcript}"
-                    text = f"{text}\n{stt_line}" if text else stt_line
-
-                if reactions:
-                    reactions_suffix = format_reactions_text(msg.get("reactions"))
-                    if reactions_suffix:
-                        if text:
-                            text = f"{text} [{reactions_suffix}]"
-                        else:
-                            text = f"[{reactions_suffix}]"
-
-                recipient_name = ""
-                recipient_id = self._get_recipient_id(msg)
-                if recipient_id:
-                    recipient_name = await self._get_peer_display_name(recipient_id)
-
-                if date_fmt or sender_name:
-                    if recipient_name:
-                        line = (
-                            f"{date_fmt} {sender_name} -> {recipient_name}:\n{text}\n\n"
-                        )
+        with open(tmp_txt, "w", encoding="utf-8") as f:
+            for msg in ordered_messages:
+                try:
+                    date_str = msg.get("date", "")
+                    if date_str:
+                        try:
+                            dt = datetime.fromisoformat(
+                                str(date_str).replace("Z", "+00:00")
+                            )
+                            date_fmt = dt.strftime("%Y-%m-%d %H:%M:%S")
+                        except (ValueError, TypeError):
+                            date_fmt = ""
                     else:
-                        line = f"{date_fmt} {sender_name}:\n{text}\n\n"
-                else:
-                    line = f"{text}\n\n"
+                        date_fmt = ""
 
-                with open(txt_path, "a", encoding="utf-8") as f:
+                    # Prefer the name already resolved in save_messages (which knows
+                    # how to name channel posts); fall back to user resolution for
+                    # messages passed straight into the TXT path (e.g. conversions).
+                    sender_name = msg.get("user_display_name") or ""
+                    if not sender_name:
+                        sender_id = self._get_sender_id(msg)
+                        if sender_id:
+                            sender_name = await self._get_user_display_name(sender_id)
+
+                    text = msg.get("text", "")
+                    if not text and "message" in msg:
+                        text = msg["message"]
+
+                    if media_placeholders:
+                        placeholder = self._get_media_placeholder(msg.get("media"))
+                        if placeholder:
+                            if text:
+                                text = f"{text}\n{placeholder}"
+                            else:
+                                text = placeholder
+
+                    transcript = msg.get("transcript")
+                    if transcript:
+                        stt_line = f"[stt] {transcript}"
+                        text = f"{text}\n{stt_line}" if text else stt_line
+
+                    if reactions:
+                        reactions_suffix = format_reactions_text(msg.get("reactions"))
+                        if reactions_suffix:
+                            if text:
+                                text = f"{text} [{reactions_suffix}]"
+                            else:
+                                text = f"[{reactions_suffix}]"
+
+                    recipient_name = ""
+                    recipient_id = self._get_recipient_id(msg)
+                    if recipient_id:
+                        recipient_name = await self._get_peer_display_name(recipient_id)
+
+                    if date_fmt or sender_name:
+                        if recipient_name:
+                            line = (
+                                f"{date_fmt} {sender_name} -> {recipient_name}:\n{text}\n\n"
+                            )
+                        else:
+                            line = f"{date_fmt} {sender_name}:\n{text}\n\n"
+                    else:
+                        line = f"{text}\n\n"
+
                     f.write(line)
-                saved += 1
-            except Exception as e:
-                logging.warning(f"Error saving message to TXT: {e}")
+                    saved += 1
+                except Exception as e:
+                    logging.warning(f"Error saving message to TXT: {e}")
+
+        os.replace(tmp_txt, txt_path)
 
         if self._fetched_usernames_count > 0 or self._fetched_chatnames_count > 0:
             self._save_config()
 
         return saved
+
+    @staticmethod
+    def _atomic_write_json(output_path: Path, data: Any) -> None:
+        """Write formatted JSON via C ``json.dumps`` atomically to prevent truncation."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp_path = output_path.with_name(f"{output_path.name}.tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_path, output_path)
 
     def make_serializable(self, obj):
         if isinstance(obj, dict):
@@ -488,9 +501,7 @@ class MessagesMixin:
 
             annotate_forum_topic_titles(serializable_messages, forum_titles)
 
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(serializable_messages, f, ensure_ascii=False, indent=2)
+        self._atomic_write_json(output_path, serializable_messages)
 
         if save_txt:
             txt_path = output_path.with_suffix(".txt")
@@ -536,10 +547,7 @@ class MessagesMixin:
                             m["attachment_path"] = download_results[mid]
                             changed = True
                 if changed:
-                    with open(output_path, "w", encoding="utf-8") as f:
-                        json.dump(
-                            serializable_messages, f, ensure_ascii=False, indent=2
-                        )
+                    self._atomic_write_json(output_path, serializable_messages)
 
         # HTML / PDF export (after media download so attachment paths are final)
         if not chat_title:
