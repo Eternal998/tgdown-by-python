@@ -49,12 +49,39 @@ class DownloadMixin:
         offset_id = 0  # always start from newest message
         all_messages: List[Any] = []
 
+        # Parse the date boundaries once; they are invariant for the whole run.
+        until_parsed = (
+            datetime.strptime(until_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            if until_date
+            else None
+        )
+        from_parsed = (
+            datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            if from_date
+            else None
+        )
+
         output_path = Path(output_file) if output_file else None
         if output_file and save_partial:
             loaded_messages, last_id = self._load_partial_messages(output_path)
             if loaded_messages:
                 all_messages = loaded_messages
-                if since_id is None:
+                partial_past_until = False
+                if until_parsed is not None:
+                    for lm in reversed(loaded_messages[-5:]):
+                        raw_dt = lm.get("date") if isinstance(lm, dict) else getattr(lm, "date", None)
+                        if isinstance(raw_dt, str):
+                            try:
+                                raw_dt = datetime.fromisoformat(raw_dt.replace(" ", "T", 1))
+                            except ValueError:
+                                raw_dt = None
+                        if isinstance(raw_dt, datetime):
+                            if raw_dt.tzinfo is None:
+                                raw_dt = raw_dt.replace(tzinfo=timezone.utc)
+                            if raw_dt.date() < until_parsed.date():
+                                partial_past_until = True
+                                break
+                if since_id is None and not partial_past_until:
                     # Resuming a first-time download; continue backwards
                     offset_id = last_id
                     if not silent:
@@ -62,8 +89,7 @@ class DownloadMixin:
                             f"Resuming download from message ID {offset_id}..."
                         )
                 else:
-                    # Incremental update: offset_id=0 finds new messages;
-                    # partial messages deduped below
+                    # Incremental update or date-windowed run: start from newest
                     offset_id = 0
 
         # Build existing ID set once; updated incrementally as new messages arrive
@@ -85,18 +111,6 @@ class DownloadMixin:
             self.logger.debug(
                 "Using offset_date=%s from from_date=%s", offset_date, from_date
             )
-
-        # Parse the date boundaries once; they are invariant for the whole run.
-        until_parsed = (
-            datetime.strptime(until_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            if until_date
-            else None
-        )
-        from_parsed = (
-            datetime.strptime(from_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            if from_date
-            else None
-        )
 
         while True:
             if self._stop_requested or (self._stop_file and self._stop_file.exists()):

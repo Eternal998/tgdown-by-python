@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from telethon.errors import FloodWaitError
@@ -297,32 +298,76 @@ async def fetch_discussion_messages(
                 return False
         return False
 
+    seen_ids: Set[int] = set()
+    messages: List[Any] = []
+    offset_id = 0
+    last_log_at = time.monotonic()
+    last_logged_count = 0
+    transient_retries = 0
+
     while True:
-        # Restart the list per attempt so a mid-iteration flood-wait retry
-        # re-pages from scratch instead of duplicating messages.
-        messages: List[Any] = []
         try:
-            async for msg in client.iter_messages(entity):
+            async for msg in client.iter_messages(entity, offset_id=offset_id):
                 if _should_stop():
                     if logger is not None and not silent:
                         logger.info(
                             "Stop requested, breaking discussion download loop..."
                         )
                     return messages
-                if min_date is not None:
-                    msg_date = coerce_datetime(_attr_or_key(msg, "date"))
-                    if msg_date is not None and msg_date < min_date:
-                        return messages
+                mid = _attr_or_key(msg, "id")
+                if mid is not None:
+                    try:
+                        mid_int = int(mid)
+                        offset_id = mid_int
+                        if mid_int in seen_ids:
+                            continue
+                        seen_ids.add(mid_int)
+                    except (TypeError, ValueError):
+                        pass
+
+                msg_date = coerce_datetime(_attr_or_key(msg, "date"))
+                if min_date is not None and msg_date is not None and msg_date < min_date:
+                    return messages
                 messages.append(msg)
+
+                now = time.monotonic()
+                if (
+                    logger is not None
+                    and not silent
+                    and (len(messages) - last_logged_count >= 500 or (now - last_log_at) >= 10.0)
+                ):
+                    date_str = msg_date.strftime("%Y-%m-%d %H:%M") if msg_date else "未知日期"
+                    logger.info(
+                        "正在扫描讨论区消息: 已读取 %d 条（当前截至 %s）...",
+                        len(messages),
+                        date_str,
+                    )
+                    last_log_at = now
+                    last_logged_count = len(messages)
             return messages
         except FloodWaitError as exc:
             wait = exc.seconds + 1
             if logger is not None and not silent:
                 logger.info(
-                    f"Flood-wait {wait}s while fetching discussion, sleeping..."
+                    f"Flood-wait {wait}s while fetching discussion (resuming from id={offset_id}), sleeping..."
                 )
             await asyncio.sleep(wait)
             continue
+        except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError) as exc:
+            transient_retries += 1
+            if transient_retries <= 3:
+                if logger is not None and not silent:
+                    logger.info(
+                        "讨论区连接短暂断开 (%s)，2 秒后从消息 ID %s 继续扫描 (%d/3)...",
+                        exc,
+                        offset_id,
+                        transient_retries,
+                    )
+                await asyncio.sleep(2.0)
+                continue
+            if logger is not None and not silent:
+                logger.warning("Failed to fetch discussion messages: %s", exc)
+            return messages
         except Exception as exc:  # noqa: BLE001 - comment fetch is best-effort
             # The call site isn't wrapped, so a discussion-download failure must
             # not abort the whole run: log and return what was collected.

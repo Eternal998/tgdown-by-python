@@ -431,27 +431,57 @@ async def fetch_channel_comments(
     # fetched by id to populate a quote, not walked as part of the download, so
     # fetching their comment threads would push comment coverage past the posts
     # actually downloaded — matching the post-based resume cursor/count.
-    post_ids = [
-        m.get("id") if isinstance(m, dict) else getattr(m, "id", None)
-        for m in messages
-        if not (
-            isinstance(m, dict)
-            and (m.get("comment_of") is not None or m.get("cited_outside_window"))
-        )
-    ]
-    post_ids = [pid for pid in post_ids if pid is not None]
+    # Bound post_ids and discussion floor by active date filters (--last-days / --min-date / --max-date)
+    # so historical messages loaded from messages.json don't force re-scanning the entire discussion history!
+    win_until_str = None
+    if getattr(args, "last_days", None) is not None:
+        base_str = getattr(args, "from_date", None) or datetime.utcnow().strftime("%Y-%m-%d")
+        base_date = datetime.strptime(base_str, "%Y-%m-%d")
+        win_until_str = (
+            base_date - timedelta(days=max(0, args.last_days - 1))
+        ).strftime("%Y-%m-%d")
+    elif getattr(args, "until", None):
+        win_until_str = args.until
+
+    win_min_date = (
+        coerce_datetime(f"{win_until_str} 00:00:00+00:00") if win_until_str else None
+    )
+    win_from_str = getattr(args, "from_date", None)
+    win_max_date = (
+        coerce_datetime(f"{win_from_str} 00:00:00+00:00") + timedelta(days=1)
+        if win_from_str
+        else None
+    )
+
+    post_ids = []
+    for m in messages:
+        if isinstance(m, dict) and (
+            m.get("comment_of") is not None or m.get("cited_outside_window")
+        ):
+            continue
+        mid = m.get("id") if isinstance(m, dict) else getattr(m, "id", None)
+        if mid is None:
+            continue
+        if win_min_date is not None or win_max_date is not None:
+            raw_dt = m.get("date") if isinstance(m, dict) else getattr(m, "date", None)
+            mdt = coerce_datetime(raw_dt)
+            if mdt is not None:
+                if win_min_date is not None and mdt.date() < win_min_date.date():
+                    continue
+                if win_max_date is not None and mdt.date() >= win_max_date.date():
+                    continue
+        post_ids.append(mid)
+
     if not post_ids:
+        downloader.logger.info("当前日期范围内没有需要抓评论的主贴，已跳过讨论区扫描。")
         return []
 
     # Date floor for the single discussion download: a comment is never older
     # than the post it replies to, so the earliest in-window post date bounds
     # the pass (optimization only — mapping still filters by post id).
-    # Subtract a small margin so the earliest post's *forwarded root* (a separate
-    # discussion message whose date can sit at/just-below the post date) is still
-    # paged: in newest-first order comments arrive before their root, so a root
-    # cut off by an exact floor would silently orphan its already-collected
-    # comments. The post-id filter keeps the looser floor correct.
     min_date = _earliest_post_date(messages, post_ids)
+    if win_min_date is not None:
+        min_date = max(min_date, win_min_date) if min_date is not None else win_min_date
     if min_date is not None:
         min_date = min_date - timedelta(minutes=5)
 
@@ -762,10 +792,31 @@ async def process_chat_download(
         )
     )
     if since_id is not None:
-        # If total_limit is set and we haven't reached it yet, skip since_id
-        # so the download continues backwards from the oldest existing message
-        # --unread always keeps its cursor: --limit then takes the newest N.
-        if unread_state is None and args.limit > 0 and existing_post_count < args.limit:
+        # Check whether existing messages already reach back past any active until_date cutoff:
+        # if they do, there's no older history left inside the window to backfill, so keep
+        # since_id to fetch strictly newer messages instead of resuming at a stale older cursor.
+        existing_past_until = False
+        until_str = download_kwargs.get("until_date")
+        if until_str and existing_messages:
+            until_dt_cut = datetime.strptime(until_str, "%Y-%m-%d").date()
+            for em in existing_messages:
+                if isinstance(em, dict) and (
+                    em.get("comment_of") is not None or em.get("cited_outside_window")
+                ):
+                    continue
+                edt = coerce_datetime(
+                    em.get("date") if isinstance(em, dict) else getattr(em, "date", None)
+                )
+                if edt is not None and edt.date() < until_dt_cut:
+                    existing_past_until = True
+                    break
+
+        if (
+            unread_state is None
+            and args.limit > 0
+            and existing_post_count < args.limit
+            and not existing_past_until
+        ):
             downloader.logger.info(
                 f"Need {args.limit - existing_post_count} more message(s), "
                 f"continuing backwards"
