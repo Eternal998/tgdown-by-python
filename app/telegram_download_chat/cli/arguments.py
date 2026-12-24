@@ -41,6 +41,7 @@ class CLIOptions:
     export_pdf: bool = False
     media_placeholders: bool = False
     no_fast_download: bool = False
+    skip_dirs: List[str] = field(default_factory=list)
     comments: bool = False
     comments_limit: Optional[int] = None
     comments_min_reactions: int = 0
@@ -174,6 +175,17 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
         help=(
             "Disable parallel multi-connection media downloads "
             "(use single-stream Telethon downloader)"
+        ),
+    )
+    parser.add_argument(
+        "--skip-dir",
+        dest="skip_dirs",
+        action="append",
+        default=[],
+        help=(
+            "Existing folder(s) to scan recursively for already-downloaded media "
+            "(including files saved by other tools). Matching files are skipped "
+            "without copying or modifying them"
         ),
     )
     parser.add_argument(

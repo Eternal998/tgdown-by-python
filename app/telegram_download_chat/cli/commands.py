@@ -675,6 +675,12 @@ async def process_chat_download(
 
     # Media failures are reported per chat, however many saves a chat takes.
     downloader._media_failures = {}
+    downloader._skip_existing_dirs = [
+        Path(p).expanduser()
+        for p in (getattr(args, "skip_dirs", None) or [])
+        if str(p).strip()
+    ]
+    downloader._external_media_index = None
 
     if args.output:
         output_path_user = Path(args.output).resolve()

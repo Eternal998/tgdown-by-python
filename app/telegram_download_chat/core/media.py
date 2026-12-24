@@ -4,10 +4,11 @@ import asyncio
 from collections import deque
 import json
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from telethon.errors import FileReferenceExpiredError, FloodWaitError
 from telethon.tl.types import (
@@ -266,6 +267,202 @@ def relative_attachment_path(path: Path, attachments_dir: Path) -> str:
     except (OSError, ValueError):
         return str(path).replace("\\", "/")
     return str(relative).replace("\\", "/")
+
+
+# Normalized extension aliases so files saved as .jpeg/.jpe/.m4v by other tools match.
+_EXT_ALIASES: Dict[str, str] = {
+    ".jpeg": ".jpg",
+    ".jpe": ".jpg",
+    ".m4v": ".mp4",
+}
+_EXT_VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".ts", ".m4v"}
+_EXT_IMAGE = {".jpg", ".jpeg", ".jpe", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif"}
+_EXT_AUDIO = {".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".aac", ".wma"}
+_SKIP_IGNORED_SUFFIXES = (".part", ".part.meta", ".tmp", ".session", ".session-journal")
+_SKIP_IGNORED_NAMES = {
+    ".download_status.json",
+    "messages.json",
+    "messages.txt",
+    "messages_unread.json",
+    "messages_unread.txt",
+}
+_LEADING_MSG_ID_RE = re.compile(r"^(\d{1,12})(?:[_\-\s.]|$)")
+# Minimum exact byte size for extension+size fallback matching (avoids tiny icon collisions).
+_SIZE_EXT_MATCH_MIN_BYTES = 64 * 1024
+
+
+def _norm_ext(name_or_path: str) -> str:
+    ext = Path(name_or_path).suffix.lower()
+    return _EXT_ALIASES.get(ext, ext)
+
+
+def _should_ignore_scan_file(name: str) -> bool:
+    low = name.lower()
+    if low in _SKIP_IGNORED_NAMES:
+        return True
+    return low.endswith(_SKIP_IGNORED_SUFFIXES)
+
+
+def _iter_dir_files(
+    roots: List[Path],
+    *,
+    max_depth: int = 10,
+) -> Any:
+    """Recursively yield ``(Path, size_bytes)`` for non-empty regular files under ``roots``."""
+    visited_dirs: Set[Tuple[int, int]] = set()
+    for root in roots:
+        if not root or not root.is_dir():
+            continue
+        stack: List[Tuple[Path, int]] = [(root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            try:
+                st_dir = cur.stat()
+                key = (st_dir.st_dev, st_dir.st_ino)
+                if key in visited_dirs:
+                    continue
+                visited_dirs.add(key)
+            except OSError:
+                continue
+            try:
+                with os.scandir(cur) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                if depth < max_depth:
+                                    stack.append((Path(entry.path), depth + 1))
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if _should_ignore_scan_file(entry.name):
+                                continue
+                            sz = entry.stat(follow_symlinks=False).st_size
+                            if sz > 0:
+                                yield Path(entry.path), sz
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+
+def scan_folder_summary(root: Path, *, max_depth: int = 10) -> Dict[str, Any]:
+    """Summarize all existing non-empty media/document files under ``root``."""
+    total_files = 0
+    total_bytes = 0
+    videos = 0
+    images = 0
+    audios = 0
+    others = 0
+    for fp, sz in _iter_dir_files([root], max_depth=max_depth):
+        total_files += 1
+        total_bytes += sz
+        ext = _norm_ext(fp.name)
+        if ext in _EXT_VIDEO:
+            videos += 1
+        elif ext in _EXT_IMAGE:
+            images += 1
+        elif ext in _EXT_AUDIO:
+            audios += 1
+        else:
+            others += 1
+    return {
+        "path": str(root),
+        "total_files": total_files,
+        "total_bytes": total_bytes,
+        "videos": videos,
+        "images": images,
+        "audios": audios,
+        "others": others,
+    }
+
+
+class ExternalMediaIndex:
+    """In-memory index of files downloaded by other tools or stored in custom folders.
+
+    Matches Telegram messages safely across naming conventions:
+    1. ``<msg_id>_<filename>`` (case-insensitive)
+    2. Exact original filename + exact byte size
+    3. Leading ``<msg_id>`` + exact byte size or filename suffix
+    4. Exact byte size + normalized extension (for files >= 64 KiB renamed by other tools)
+    5. Unique exact filename match when Telegram does not supply a file size
+    """
+
+    def __init__(self, roots: List[Path], *, max_depth: int = 10) -> None:
+        self.roots = [Path(r) for r in roots if r]
+        self.total_files = 0
+        self.total_bytes = 0
+        self._by_name_size: Dict[Tuple[str, int], Path] = {}
+        self._by_name: Dict[str, List[Tuple[int, Path]]] = {}
+        self._by_size_ext: Dict[Tuple[int, str], Path] = {}
+        self._by_msg_id: Dict[str, List[Tuple[str, int, Path]]] = {}
+
+        for fp, sz in _iter_dir_files(self.roots, max_depth=max_depth):
+            self.total_files += 1
+            self.total_bytes += sz
+            low = fp.name.lower()
+            ext = _norm_ext(low)
+            self._by_name_size.setdefault((low, sz), fp)
+            self._by_name.setdefault(low, []).append((sz, fp))
+            if sz >= _SIZE_EXT_MATCH_MIN_BYTES and ext:
+                self._by_size_ext.setdefault((sz, ext), fp)
+            m = _LEADING_MSG_ID_RE.match(low)
+            if m:
+                self._by_msg_id.setdefault(m.group(1), []).append((low, sz, fp))
+
+    def match(
+        self, msg_id: str, filename: str, est_size: int
+    ) -> Optional[Tuple[Path, int, str]]:
+        """Return ``(path, size, reason)`` if a local file matches, else ``None``."""
+        fname_low = (filename or "").lower()
+        ext = _norm_ext(fname_low)
+        mid = str(msg_id or "").strip()
+
+        # 1. Exact <msg_id>_<filename> (from this tool or compatible exports)
+        if mid and fname_low:
+            key = f"{mid}_{fname_low}"
+            for sz, fp in self._by_name.get(key, ()):
+                if sz > 0 and (est_size <= 0 or sz == est_size):
+                    return fp, sz, "id_name"
+
+        # 2. Exact original filename + exact byte size (works across most tools)
+        if fname_low and est_size > 0:
+            fp = self._by_name_size.get((fname_low, est_size))
+            if fp is not None:
+                return fp, est_size, "name_size"
+
+        # 3. Leading <msg_id> with matching byte size or filename suffix
+        if mid:
+            entries = self._by_msg_id.get(mid, ())
+            if est_size > 0:
+                for _low, sz, fp in entries:
+                    if sz == est_size:
+                        f_ext = _norm_ext(_low)
+                        if not ext or not f_ext or f_ext == ext:
+                            return fp, sz, "id_size"
+            if fname_low:
+                for low, sz, fp in entries:
+                    if (
+                        low == fname_low
+                        or low.endswith(f"_{fname_low}")
+                        or low.endswith(f" - {fname_low}")
+                        or low.endswith(f" {fname_low}")
+                    ):
+                        if sz > 0:
+                            return fp, sz, "id_suffix"
+
+        # 4. Exact byte size + normalized extension (>= 64 KiB) for renamed media
+        if est_size >= _SIZE_EXT_MATCH_MIN_BYTES and ext:
+            fp = self._by_size_ext.get((est_size, ext))
+            if fp is not None:
+                return fp, est_size, "size_ext"
+
+        # 5. Unique exact filename fallback when Telegram reports no size
+        if fname_low and est_size <= 0:
+            matches = self._by_name.get(fname_low, ())
+            if len(matches) == 1 and matches[0][0] > 0:
+                return matches[0][1], matches[0][0], "name_only"
+
+        return None
 
 
 class MediaMixin:
@@ -1105,10 +1302,17 @@ class MediaMixin:
     @staticmethod
     def _largest_photo_size(photo: Photo) -> Optional[int]:
         """Largest known byte size across a Photo's available sizes."""
-        sizes = [
-            getattr(s, "size", None) for s in (getattr(photo, "sizes", None) or [])
-        ]
-        sizes = [s for s in sizes if isinstance(s, int)]
+        sizes: List[int] = []
+        for s in getattr(photo, "sizes", None) or []:
+            sz = getattr(s, "size", None)
+            if isinstance(sz, int):
+                sizes.append(sz)
+                continue
+            prog = getattr(s, "sizes", None)
+            if isinstance(prog, (list, tuple)):
+                int_prog = [p for p in prog if isinstance(p, int)]
+                if int_prog:
+                    sizes.append(max(int_prog))
         return max(sizes) if sizes else None
 
     async def download_all_media(
@@ -1217,11 +1421,35 @@ class MediaMixin:
 
         existing_on_disk = _scan_existing_attachments(attachments_dir)
 
+        skip_dirs = [
+            Path(p) for p in (getattr(self, "_skip_existing_dirs", None) or []) if str(p).strip()
+        ]
+        ext_index: Optional[ExternalMediaIndex] = None
+        if skip_dirs:
+            cached_idx = getattr(self, "_external_media_index", None)
+            if (
+                isinstance(cached_idx, ExternalMediaIndex)
+                and cached_idx.roots == skip_dirs
+            ):
+                ext_index = cached_idx
+            else:
+                ext_index = ExternalMediaIndex(skip_dirs)
+                self._external_media_index = ext_index
+                self.logger.info(
+                    "参考目录已扫描: %s（共 %d 个文件 / %.1f MB）",
+                    ", ".join(str(p) for p in skip_dirs),
+                    ext_index.total_files,
+                    ext_index.total_bytes / _BYTES_PER_MB,
+                )
+
         results: Dict[str, str] = {}
         raw_pending: List[Tuple[int, str, int, Any]] = []
         known_sizes: Dict[str, int] = {}
         cached_count = 0
         cached_bytes = 0
+        ext_skipped_count = 0
+        ext_skipped_bytes = 0
+        ext_reason_counts: Dict[str, int] = {}
         pending_est_bytes = 0
         downloadable_count = 0
 
@@ -1250,6 +1478,22 @@ class MediaMixin:
                 cached_count += 1
                 cached_bytes += disk_size
                 continue
+
+            if ext_index is not None and msg_id:
+                ext_hit = ext_index.match(msg_id, filename, est_size)
+                if ext_hit is not None:
+                    matched_path, matched_size, reason = ext_hit
+                    results[msg_id] = relative_attachment_path(
+                        matched_path, attachments_dir
+                    )
+                    self._media_stats.cached_files += 1
+                    self._media_stats.cached_bytes += matched_size
+                    cached_count += 1
+                    cached_bytes += matched_size
+                    ext_skipped_count += 1
+                    ext_skipped_bytes += matched_size
+                    ext_reason_counts[reason] = ext_reason_counts.get(reason, 0) + 1
+                    continue
 
             if est_size > 0:
                 size_val = est_size
@@ -1308,6 +1552,16 @@ class MediaMixin:
                 cached_bytes / _BYTES_PER_MB,
                 remaining_initial,
                 pending_est_bytes / _BYTES_PER_MB,
+            )
+        if ext_skipped_count > 0:
+            reason_summary = ", ".join(
+                f"{k}={v}" for k, v in sorted(ext_reason_counts.items())
+            )
+            self.logger.info(
+                "参考目录命中跳过: %d 个文件 (%.1f MB) [%s]（原文件保持不动）",
+                ext_skipped_count,
+                ext_skipped_bytes / _BYTES_PER_MB,
+                reason_summary,
             )
 
         if total > 0:

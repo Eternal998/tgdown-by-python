@@ -25,6 +25,7 @@ from telegram_download_chat.core.auth_utils import (
 )
 from telegram_download_chat.core.completion import inspect_chat_completion
 from telegram_download_chat.core.crypto_accel import active_aes_backend, enable_native_aes
+from telegram_download_chat.core.media import scan_folder_summary
 from telegram_download_chat.core.progress import PROGRESS_ENV_VAR, parse_progress_line
 from telegram_download_chat.core.qr_login import QrLoginError, qr_code_matrix, qr_login
 from telegram_download_chat.paths import (
@@ -149,6 +150,22 @@ def _build_cmd_args(form: Dict[str, Any]) -> List[str]:
         cl = form.get("comments_limit")
         if cl not in (None, "", 0, "0"):
             args.extend(["--comments-limit", str(int(cl))])
+
+    skip_dir_raw = str(form.get("skip_dir") or "").strip()
+    if skip_dir_raw:
+        root = get_downloads_dir().resolve()
+        cand = Path(skip_dir_raw)
+        if not cand.is_absolute():
+            cand = (root / skip_dir_raw).resolve()
+        else:
+            cand = cand.resolve()
+        if not cand.is_relative_to(root):
+            raise ValueError("参考目录必须位于容器下载目录内")
+        if cand.is_file():
+            cand = cand.parent
+        if not cand.is_dir():
+            raise ValueError(f"参考目录不存在: {skip_dir_raw}")
+        args.extend(["--skip-dir", str(cand)])
 
     return args
 
@@ -1087,6 +1104,104 @@ def create_app(web_password: str = ""):
             raise FileNotFoundError("文件不存在或无权访问")
         return candidate
 
+    def _safe_dir_under_downloads(rel_or_abs: str) -> Path:
+        root = get_downloads_dir().resolve()
+        raw = str(rel_or_abs or "").strip()
+        if not raw or raw in (".", "/"):
+            if not root.is_dir():
+                root.mkdir(parents=True, exist_ok=True)
+            return root
+        cand = Path(raw)
+        candidate = (cand if cand.is_absolute() else (root / raw)).resolve()
+        if not candidate.is_relative_to(root):
+            raise FileNotFoundError("路径超出下载目录范围，无权访问")
+        if candidate.is_file():
+            candidate = candidate.parent
+        if not candidate.is_dir():
+            raise FileNotFoundError("文件夹不存在")
+        return candidate
+
+    def _rel_display_path(target: Path) -> str:
+        root = get_downloads_dir().resolve()
+        rel = target.resolve().relative_to(root).as_posix()
+        return rel if rel else "."
+
+    async def browse_folders(request: web.Request) -> web.Response:
+        req_path = request.query.get("path", "")
+        try:
+            cur = _safe_dir_under_downloads(req_path)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        root = get_downloads_dir().resolve()
+        rel_cur = _rel_display_path(cur)
+        parent_rel: Optional[str] = None
+        if cur.resolve() != root:
+            parent_rel = _rel_display_path(cur.parent)
+
+        dirs: List[Dict[str, str]] = []
+        files: List[Dict[str, Any]] = []
+        total_files_in_dir = 0
+        try:
+            with os.scandir(cur) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            p = Path(entry.path)
+                            dirs.append(
+                                {
+                                    "name": entry.name,
+                                    "rel_path": _rel_display_path(p),
+                                    "abs_path": str(p),
+                                }
+                            )
+                        elif entry.is_file(follow_symlinks=False):
+                            low = entry.name.lower()
+                            if low.endswith((".part", ".part.meta", ".tmp")):
+                                continue
+                            total_files_in_dir += 1
+                            if len(files) < 150:
+                                st = entry.stat(follow_symlinks=False)
+                                p = Path(entry.path)
+                                files.append(
+                                    {
+                                        "name": entry.name,
+                                        "rel_path": _rel_display_path(p),
+                                        "size": st.st_size,
+                                    }
+                                )
+                    except OSError:
+                        continue
+        except OSError as exc:
+            return web.json_response({"error": f"读取目录失败: {exc}"}, status=500)
+
+        dirs.sort(key=lambda d: d["name"].lower())
+        files.sort(key=lambda f: f["name"].lower())
+        return web.json_response(
+            {
+                "root": str(root),
+                "current": rel_cur,
+                "current_abs": str(cur),
+                "parent": parent_rel,
+                "dirs": dirs[:300],
+                "files": files,
+                "total_files_in_dir": total_files_in_dir,
+            }
+        )
+
+    async def scan_skip_dir(request: web.Request) -> web.Response:
+        body = await request.json()
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_path:
+            return web.json_response({"error": "请先选择要检测的文件夹或文件"}, status=400)
+        try:
+            target = _safe_dir_under_downloads(raw_path)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        summary = await asyncio.to_thread(scan_folder_summary, target)
+        summary["rel_path"] = _rel_display_path(target)
+        summary["abs_path"] = str(target)
+        return web.json_response(summary)
+
     async def list_files(_request: web.Request) -> web.Response:
         root = get_downloads_dir()
         items: List[Dict[str, Any]] = []
@@ -1175,6 +1290,8 @@ def create_app(web_password: str = ""):
     app.router.add_get("/api/files", list_files)
     app.router.add_get("/api/files/preview", preview_file)
     app.router.add_get("/api/files/download", download_file_route)
+    app.router.add_get("/api/folders", browse_folders)
+    app.router.add_post("/api/skip-dir/scan", scan_skip_dir)
     return app
 
 
