@@ -665,36 +665,61 @@ def media_failure_warning(result: Dict[str, Any]) -> str:
 def _resolve_topic_dir_name(
     parent_dir: Path, title: str, key: Any, *, preserve_name: bool
 ) -> str:
-    """Resolve a topic subfolder name, reusing an existing folder when possible."""
+    """Resolve a topic subfolder name, reusing an existing folder when possible.
+
+    When ``preserve_name`` is True (``--no-attachments-dir``), reuses existing
+    folders matching exact title, ``(<topic_id>)`` suffix (e.g. ``阿华田_优优 (53251)``),
+    or case-insensitive title/slug. New topic folders follow ``<title> (<topic_id>)``
+    automatically when existing siblings already use that convention.
+    """
     if key == GENERAL_KEY:
         slug = GENERAL_KEY
         cleaned = GENERAL_TITLE
+        id_suffix_re = None
     else:
+        topic_id_str = str(int(key))
         slug = slugify_topic(title, int(key))
         cleaned = re.sub(r'[\\/:*?"<>|]', "_", (title or "").strip()).strip(". ")
         cleaned = cleaned[:100].rstrip(". ") or slug
+        id_suffix_re = re.compile(rf"\({re.escape(topic_id_str)}\)$")
 
     if not preserve_name:
         return slug
 
+    has_paren_id_style = False
     if parent_dir.is_dir():
         targets = {cleaned.lower(), slug.lower()}
         if key == GENERAL_KEY:
             targets.add("general")
+        id_match: Optional[str] = None
+        exact_match: Optional[str] = None
         ci_match: Optional[str] = None
+        paren_id_re = re.compile(r"\(\d+\)$")
         try:
             with os.scandir(parent_dir) as entries:
                 for entry in entries:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    if entry.name == cleaned:
-                        return entry.name
-                    if ci_match is None and entry.name.lower() in targets:
-                        ci_match = entry.name
+                    name = entry.name
+                    if paren_id_re.search(name.strip()):
+                        has_paren_id_style = True
+                    if id_suffix_re is not None and id_suffix_re.search(name.strip()):
+                        id_match = name
+                    if name == cleaned:
+                        exact_match = name
+                    if ci_match is None and name.lower() in targets:
+                        ci_match = name
         except OSError:
             pass
+        if id_match is not None:
+            return id_match
+        if exact_match is not None:
+            return exact_match
         if ci_match is not None:
             return ci_match
+
+    if key != GENERAL_KEY and has_paren_id_style:
+        return f"{cleaned} ({int(key)})"
     return cleaned
 
 
