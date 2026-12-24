@@ -21,6 +21,9 @@ from telegram_download_chat import __version__
 from telegram_download_chat.core.auth_utils import (
     TelegramAuth,
     TelegramAuthError,
+    build_proxy_url,
+    decompose_proxy_url,
+    mask_proxy_url,
     resolve_proxy_url,
 )
 from telegram_download_chat.core.completion import inspect_chat_completion
@@ -745,12 +748,23 @@ def create_app(web_password: str = ""):
             if raw_hash and raw_hash != "YOUR_API_HASH"
             else ""
         )
+        raw_proxy = str(settings.get("proxy_url") or "")
+        proxy_parts = decompose_proxy_url(raw_proxy)
+        safe_proxy = {
+            "type": proxy_parts["type"],
+            "host": proxy_parts["host"],
+            "port": proxy_parts["port"],
+            "username": proxy_parts["username"],
+            "password_set": proxy_parts["password_set"],
+            "mtproxy_secret_set": proxy_parts["mtproxy_secret_set"],
+        }
         safe_settings = {
             "api_id": "" if settings.get("api_id") == "YOUR_API_ID" else str(settings.get("api_id") or ""),
             "api_hash_set": bool(raw_hash and raw_hash != "YOUR_API_HASH"),
             "api_hash_masked": api_hash_masked,
-            "proxy_url": str(settings.get("proxy_url") or ""),
-            "resolved_proxy": resolve_proxy_url(str(settings.get("proxy_url") or "")) or "",
+            "proxy_url": mask_proxy_url(raw_proxy) if raw_proxy else "",
+            "proxy": safe_proxy,
+            "resolved_proxy": mask_proxy_url(resolve_proxy_url(raw_proxy)) if resolve_proxy_url(raw_proxy) else "",
             "downloads_dir": str(get_downloads_dir()),
             "media_concurrency": int(settings.get("media_concurrency") or 4),
             "media_parallel_connections": int(settings.get("media_parallel_connections") or 4),
@@ -804,13 +818,65 @@ def create_app(web_password: str = ""):
             ctrl.sse_queues.discard(q)
         return resp
 
+    def _resolve_proxy_payload(body: Dict[str, Any], existing_url: str) -> str:
+        """Build proxy_url from structured UI fields, keeping saved secrets when blank."""
+        if "type" not in body and "proxy_url" in body:
+            return str(body.get("proxy_url") or "").strip()
+        existing = decompose_proxy_url(existing_url)
+        ptype = str(body.get("type") or "none").strip().lower()
+        if ptype in ("none", "direct", "off", ""):
+            return ""
+        host = str(body.get("host") or "").strip()
+        port = body.get("port")
+        username = str(body.get("username") or "").strip()
+        pw_in = str(body.get("password") or "")
+        if (
+            not pw_in
+            and not body.get("clear_password")
+            and existing["password_set"]
+            and ptype == existing["type"]
+            and (username == existing["username"] or bool(username))
+        ):
+            password = existing["password"]
+        else:
+            password = pw_in
+        sec_in = str(body.get("mtproxy_secret") or "").strip()
+        if (
+            not sec_in
+            and not body.get("clear_mtproxy_secret")
+            and existing["mtproxy_secret_set"]
+            and ptype == "mtproxy"
+        ):
+            mtproxy_secret = existing["mtproxy_secret"]
+        else:
+            mtproxy_secret = sec_in
+        return build_proxy_url(
+            ptype,
+            host,
+            port,
+            username=username,
+            password=password,
+            mtproxy_secret=mtproxy_secret,
+        )
+
+    def _safe_proxy_view(proxy_url: str) -> Dict[str, Any]:
+        parts = decompose_proxy_url(proxy_url)
+        return {
+            "type": parts["type"],
+            "host": parts["host"],
+            "port": parts["port"],
+            "username": parts["username"],
+            "password_set": parts["password_set"],
+            "mtproxy_secret_set": parts["mtproxy_secret_set"],
+            "masked": mask_proxy_url(proxy_url) if proxy_url else "直连 (无代理)",
+        }
+
     async def save_api_config(request: web.Request) -> web.Response:
         body = await request.json()
         cfg = _read_config()
         settings = cfg.setdefault("settings", {})
         api_id = str(body.get("api_id") or "").strip()
         api_hash = str(body.get("api_hash") or "").strip()
-        proxy_url = str(body.get("proxy_url") or "").strip()
         downloads_dir = str(body.get("downloads_dir") or "").strip()
 
         if api_id:
@@ -819,23 +885,51 @@ def create_app(web_password: str = ""):
             settings["api_id"] = int(api_id)
         if api_hash:
             settings["api_hash"] = api_hash
-        settings["proxy_url"] = proxy_url
+        if "proxy_url" in body or "type" in body:
+            try:
+                settings["proxy_url"] = _resolve_proxy_payload(
+                    body, str(settings.get("proxy_url") or "")
+                )
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
         if downloads_dir:
             settings["downloads_dir"] = downloads_dir
         else:
             settings.pop("downloads_dir", None)
         _write_config(cfg)
         ctrl._cached_user = None
-        return web.json_response({"ok": True, "downloads_dir": str(get_downloads_dir())})
+        return web.json_response(
+            {
+                "ok": True,
+                "downloads_dir": str(get_downloads_dir()),
+                "proxy": _safe_proxy_view(str(settings.get("proxy_url") or "")),
+            }
+        )
+
+    async def save_proxy_config(request: web.Request) -> web.Response:
+        body = await request.json()
+        cfg = _read_config()
+        settings = cfg.setdefault("settings", {})
+        try:
+            proxy_url = _resolve_proxy_payload(body, str(settings.get("proxy_url") or ""))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        settings["proxy_url"] = proxy_url
+        _write_config(cfg)
+        return web.json_response({"ok": True, "proxy": _safe_proxy_view(proxy_url)})
 
     async def test_proxy(request: web.Request) -> web.Response:
         if ctrl.running:
             return web.json_response({"error": "下载运行中，请先停止后再测试连接"}, status=409)
         body = await request.json()
-        proxy_url = str(body.get("proxy_url") or "").strip() or None
-        resolved = resolve_proxy_url(proxy_url) or "直连 (无代理)"
         cfg = _read_config()
         settings = cfg.get("settings") or {}
+        try:
+            proxy_url = _resolve_proxy_payload(body, str(settings.get("proxy_url") or "")) or None
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        resolved = resolve_proxy_url(proxy_url)
+        display = mask_proxy_url(resolved) if resolved else "直连 (无代理)"
         raw_id = str(settings.get("api_id") or "").strip()
         raw_hash = str(settings.get("api_hash") or "").strip()
         if not raw_id or raw_id == "YOUR_API_ID" or not raw_hash or raw_hash == "YOUR_API_HASH":
@@ -848,9 +942,9 @@ def create_app(web_password: str = ""):
         )
         try:
             await asyncio.wait_for(auth.initialize(), timeout=15.0)
-            return web.json_response({"ok": True, "message": f"连接 Telegram 服务器成功！（当前路径: {resolved}）"})
+            return web.json_response({"ok": True, "message": f"连接 Telegram 服务器成功！（当前路径: {display}）"})
         except Exception as exc:
-            return web.json_response({"error": f"连接失败 ({resolved}): {exc}"}, status=400)
+            return web.json_response({"error": f"连接失败 ({display}): {exc}"}, status=400)
         finally:
             await auth.close()
 
@@ -1284,6 +1378,7 @@ def create_app(web_password: str = ""):
     app.router.add_get("/api/state", get_state)
     app.router.add_get("/api/events", events)
     app.router.add_post("/api/config/api", save_api_config)
+    app.router.add_post("/api/config/proxy", save_proxy_config)
     app.router.add_post("/api/config/proxy-test", test_proxy)
     app.router.add_post("/api/config/form", save_form)
     app.router.add_post("/api/config/hot", save_hot)

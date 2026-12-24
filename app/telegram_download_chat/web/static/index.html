@@ -174,6 +174,31 @@
       gap: 0.85rem;
     }
 
+    .proxy-row-1 {
+      display: grid;
+      grid-template-columns: minmax(150px, 1fr) minmax(200px, 2.2fr) minmax(96px, 0.7fr);
+      gap: 0.75rem;
+    }
+
+    .proxy-row-2 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.75rem;
+    }
+
+    .proxy-actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 720px) {
+      .proxy-row-1,
+      .proxy-row-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
     .field {
       display: flex;
       flex-direction: column;
@@ -721,8 +746,8 @@
     <div role="tabpanel" id="panel-settings" aria-labelledby="tab-btn-settings" hidden>
       <div style="display:flex; flex-direction:column; gap:0.85rem;">
         <section class="card">
-          <h2>1. Telegram API 凭证与网络代理</h2>
-          <p class="hint">API 凭证可在 <a href="https://my.telegram.org" target="_blank" rel="noreferrer">my.telegram.org</a> 获取；NAS 容器通常需要填代理地址才能直连 Telegram。</p>
+          <h2>1. Telegram API 凭证与保存目录</h2>
+          <p class="hint">API 凭证可在 <a href="https://my.telegram.org" target="_blank" rel="noreferrer">my.telegram.org</a> 获取；代理请在下方「代理」卡片单独保存与测试。</p>
 
           <form id="api-form" method="POST" style="display:flex; flex-direction:column; gap:0.75rem;">
             <div class="grid-2">
@@ -738,21 +763,61 @@
                 </div>
                 <span class="hint" id="api-hash-hint"></span>
               </div>
-              <div class="field">
-                <label for="proxy-url-input">代理地址（留空则无代理直连）</label>
-                <input type="text" id="proxy-url-input" name="proxy_url" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例: socks5://host.docker.internal:7890 或 http://192.168.1.2:7890">
-              </div>
-              <div class="field">
+              <div class="field" style="grid-column: 1 / -1;">
                 <label for="custom-dl-dir-input">容器内保存目录（一般留空保持 /downloads）</label>
                 <input type="text" id="custom-dl-dir-input" name="downloads_dir" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/downloads">
               </div>
             </div>
             <div class="row">
-              <button type="submit" class="primary" id="save-api-btn">💾 保存 API 与代理配置</button>
-              <button type="button" id="test-proxy-btn">🌐 测试代理连通性</button>
+              <button type="submit" class="primary" id="save-api-btn">💾 保存 API 与目录配置</button>
             </div>
           </form>
           <div class="status-line" id="api-status-msg" hidden></div>
+        </section>
+
+        <section class="card">
+          <h2>🛡️ 代理</h2>
+          <form id="proxy-form" method="POST" style="display:flex; flex-direction:column; gap:0.85rem;">
+            <div class="proxy-row-1">
+              <div class="field">
+                <label for="proxy-type-select">类型</label>
+                <select id="proxy-type-select" name="type">
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP</option>
+                  <option value="socks4">SOCKS4</option>
+                  <option value="mtproxy">MTProxy</option>
+                  <option value="none">无代理 (直连)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="proxy-host-input">主机</label>
+                <input type="text" id="proxy-host-input" name="host" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="192.168.1.9">
+              </div>
+              <div class="field">
+                <label for="proxy-port-input">端口</label>
+                <input type="text" id="proxy-port-input" name="port" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="7890">
+              </div>
+            </div>
+            <div class="proxy-row-2">
+              <div class="field">
+                <label for="proxy-user-input">用户名（可选）</label>
+                <input type="text" id="proxy-user-input" name="username" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空表示免认证">
+              </div>
+              <div class="field">
+                <label for="proxy-pass-input">密码（可选）</label>
+                <input type="password" id="proxy-pass-input" name="password" autocomplete="new-password" placeholder="留空表示无密码">
+              </div>
+              <div class="field">
+                <label for="proxy-secret-input">MTProxy 密钥</label>
+                <input type="password" id="proxy-secret-input" name="mtproxy_secret" autocomplete="off" placeholder="(仅适用于 MTProxy)">
+              </div>
+            </div>
+            <div class="proxy-actions">
+              <button type="submit" class="primary" id="save-proxy-btn">💾 保存</button>
+              <button type="button" id="test-proxy-btn">⚡ 测试</button>
+            </div>
+          </form>
+          <div class="status-line" id="proxy-status-msg" hidden></div>
         </section>
 
         <section class="card">
@@ -1278,7 +1343,7 @@
         const s = data.settings || {};
         $("api-id-input").value = s.api_id || "";
         $("api-hash-hint").textContent = s.api_hash_set ? `当前已保存: ${s.api_hash_masked}（不修改请留空）` : "尚未配置 API Hash";
-        $("proxy-url-input").value = s.proxy_url || "";
+        applyProxyView(s.proxy || {});
         $("custom-dl-dir-input").value = s.downloads_dir || "";
         $("hot-concurrency").value = s.media_concurrency ?? 4;
         $("hot-connections").value = s.media_parallel_connections ?? 4;
@@ -1783,6 +1848,43 @@
       $("refresh-files-btn").addEventListener("click", refreshFiles);
 
       /* ---- Settings, Proxy & Auth ---- */
+      function syncProxyFieldStates() {
+        const t = $("proxy-type-select").value;
+        const isNone = t === "none";
+        const isMt = t === "mtproxy";
+        $("proxy-host-input").disabled = isNone;
+        $("proxy-port-input").disabled = isNone;
+        $("proxy-user-input").disabled = isNone || isMt;
+        $("proxy-pass-input").disabled = isNone || isMt;
+        $("proxy-secret-input").disabled = !isMt;
+      }
+
+      function applyProxyView(p) {
+        const t = p.type || "none";
+        $("proxy-type-select").value = ["socks5", "http", "socks4", "mtproxy", "none"].includes(t) ? t : "none";
+        $("proxy-host-input").value = p.host || "";
+        $("proxy-port-input").value = p.port || "";
+        $("proxy-user-input").value = p.username || "";
+        $("proxy-pass-input").value = "";
+        $("proxy-pass-input").placeholder = p.password_set ? "(已保存，留空则保留)" : "留空表示无密码";
+        $("proxy-secret-input").value = "";
+        $("proxy-secret-input").placeholder = p.mtproxy_secret_set ? "(已保存，留空则保留)" : "(仅适用于 MTProxy)";
+        syncProxyFieldStates();
+      }
+
+      function collectProxyPayload() {
+        return {
+          type: $("proxy-type-select").value,
+          host: $("proxy-host-input").value.trim(),
+          port: $("proxy-port-input").value.trim(),
+          username: $("proxy-user-input").value.trim(),
+          password: $("proxy-pass-input").value,
+          mtproxy_secret: $("proxy-secret-input").value.trim(),
+        };
+      }
+
+      $("proxy-type-select").addEventListener("change", syncProxyFieldStates);
+
       $("toggle-hash-btn").addEventListener("click", () => {
         const inp = $("api-hash-input");
         const show = inp.type === "password";
@@ -1799,13 +1901,12 @@
             body: JSON.stringify({
               api_id: $("api-id-input").value.trim(),
               api_hash: $("api-hash-input").value.trim(),
-              proxy_url: $("proxy-url-input").value.trim(),
               downloads_dir: $("custom-dl-dir-input").value.trim(),
             }),
           });
           $("downloads-dir-readonly").value = res.downloads_dir;
           $("api-hash-input").value = "";
-          showLine($("api-status-msg"), "✅ API 与代理配置已保存！", "ok");
+          showLine($("api-status-msg"), "✅ API 与目录配置已保存！", "ok");
           const auth = await api("/api/auth/status");
           renderAuthBadge(auth);
         } catch (err) {
@@ -1813,17 +1914,32 @@
         }
       });
 
+      $("proxy-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api("/api/config/proxy", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(collectProxyPayload()),
+          });
+          applyProxyView(res.proxy || {});
+          showLine($("proxy-status-msg"), `✅ 代理已保存：${(res.proxy && res.proxy.masked) || "直连 (无代理)"}`, "ok");
+        } catch (err) {
+          showLine($("proxy-status-msg"), `保存失败: ${err.message}`, "err");
+        }
+      });
+
       $("test-proxy-btn").addEventListener("click", async () => {
-        showLine($("api-status-msg"), "⏳ 正在测试连接 Telegram 服务器…");
+        showLine($("proxy-status-msg"), "⏳ 正在测试连接 Telegram 服务器…");
         try {
           const res = await api("/api/config/proxy-test", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ proxy_url: $("proxy-url-input").value.trim() }),
+            body: JSON.stringify(collectProxyPayload()),
           });
-          showLine($("api-status-msg"), `✅ ${res.message}`, "ok");
+          showLine($("proxy-status-msg"), `✅ ${res.message}`, "ok");
         } catch (err) {
-          showLine($("api-status-msg"), `❌ ${err.message}`, "err");
+          showLine($("proxy-status-msg"), `❌ ${err.message}`, "err");
         }
       });
 

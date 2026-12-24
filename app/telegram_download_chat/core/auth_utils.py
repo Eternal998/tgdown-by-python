@@ -5,7 +5,7 @@ import logging
 import os
 from pathlib import Path
 from typing import Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from urllib.request import getproxies
 
 from telethon import TelegramClient
@@ -90,6 +90,160 @@ def resolve_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
     if raw:
         return _normalize_proxy_scheme(raw)
     return get_system_proxy_url()
+
+
+def _format_host_for_url(host: str) -> str:
+    h = (host or "").strip()
+    if ":" in h and not (h.startswith("[") and h.endswith("]")):
+        return f"[{h}]"
+    return h
+
+
+def mask_proxy_url(proxy_url: Optional[str]) -> str:
+    """Mask password or MTProxy secret in a proxy URL for safe logs and API responses."""
+    raw = (proxy_url or "").strip()
+    if not raw or raw.lower() in ("none", "direct", "off", "false", "0"):
+        return "直连 (无代理)"
+    norm = _normalize_proxy_scheme(raw)
+    try:
+        parsed = urlparse(norm)
+    except Exception:
+        return "***"
+    scheme = (parsed.scheme or "").lower()
+    host = _format_host_for_url(parsed.hostname or "")
+    port = f":{parsed.port}" if parsed.port else ""
+    if scheme == "mtproxy":
+        return f"mtproxy://***@{host}{port}" if host else "mtproxy://***"
+    if parsed.password is not None:
+        user = quote(unquote(parsed.username or ""), safe="")
+        return f"{scheme}://{user}:***@{host}{port}"
+    if parsed.username:
+        user = quote(unquote(parsed.username), safe="")
+        return f"{scheme}://{user}@{host}{port}"
+    return f"{scheme}://{host}{port}" if host else norm
+
+
+def build_proxy_url(
+    proxy_type: str,
+    host: str,
+    port: object = "",
+    username: str = "",
+    password: str = "",
+    mtproxy_secret: str = "",
+) -> str:
+    """Build a normalized proxy URL from structured UI fields."""
+    ptype = (proxy_type or "none").strip().lower()
+    if ptype in ("none", "direct", "off", ""):
+        return ""
+    if ptype == "https":
+        ptype = "http"
+    if ptype not in ("socks5", "socks4", "http", "mtproxy"):
+        raise ValueError(f"不支持的代理类型: {proxy_type}")
+
+    host_clean = (host or "").strip()
+    if not host_clean:
+        raise ValueError("请输入代理主机地址（如 192.168.1.9）")
+    # Strip accidental scheme prefix if pasted into the host box
+    if "://" in host_clean:
+        host_clean = host_clean.split("://", 1)[1].split("/", 1)[0]
+
+    port_str = str(port if port is not None else "").strip()
+    if not port_str:
+        port_num = 443 if ptype == "mtproxy" else (1080 if ptype.startswith("socks") else 8080)
+    else:
+        if not port_str.isdigit():
+            raise ValueError("代理端口必须是 1~65535 的数字")
+        port_num = int(port_str)
+        if not (1 <= port_num <= 65535):
+            raise ValueError("代理端口必须在 1~65535 之间")
+
+    host_fmt = _format_host_for_url(host_clean)
+    if ptype == "mtproxy":
+        secret = (mtproxy_secret or "").strip()
+        if not secret:
+            raise ValueError("使用 MTProxy 时必须填写 MTProxy 密钥")
+        return f"mtproxy://{quote(secret, safe='')}@{host_fmt}:{port_num}"
+
+    user = (username or "").strip()
+    pw = password or ""
+    if user and pw:
+        auth = f"{quote(user, safe='')}:{quote(pw, safe='')}@"
+    elif user:
+        auth = f"{quote(user, safe='')}@"
+    elif pw:
+        auth = f":{quote(pw, safe='')}@"
+    else:
+        auth = ""
+    return f"{ptype}://{auth}{host_fmt}:{port_num}"
+
+
+def decompose_proxy_url(proxy_url: Optional[str]) -> dict:
+    """Split a proxy URL into structured fields suitable for UI rendering."""
+    raw = (proxy_url or "").strip()
+    empty = {
+        "type": "none",
+        "host": "",
+        "port": "",
+        "username": "",
+        "password": "",
+        "password_set": False,
+        "mtproxy_secret": "",
+        "mtproxy_secret_set": False,
+    }
+    if not raw or raw.lower() in ("none", "direct", "off", "false", "0"):
+        return empty
+    norm = _normalize_proxy_scheme(raw)
+    try:
+        parsed = urlparse(norm)
+    except Exception:
+        return empty
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        scheme = "http"
+    if scheme not in ("socks5", "socks4", "http", "mtproxy"):
+        return empty
+    host = parsed.hostname or ""
+    port = str(parsed.port) if parsed.port else ""
+    if scheme == "mtproxy":
+        secret = unquote(parsed.username or "")
+        return {
+            "type": "mtproxy",
+            "host": host,
+            "port": port,
+            "username": "",
+            "password": "",
+            "password_set": False,
+            "mtproxy_secret": secret,
+            "mtproxy_secret_set": bool(secret),
+        }
+    username = unquote(parsed.username or "")
+    password = unquote(parsed.password or "") if parsed.password is not None else ""
+    return {
+        "type": scheme,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+        "password_set": bool(password),
+        "mtproxy_secret": "",
+        "mtproxy_secret_set": False,
+    }
+
+
+def parse_mtproxy_url(proxy_url: Optional[str]) -> Optional[tuple]:
+    """Return ``(host, port, secret)`` when ``proxy_url`` is an ``mtproxy://`` URL."""
+    resolved = resolve_proxy_url(proxy_url)
+    if not resolved:
+        return None
+    parsed = urlparse(resolved)
+    if (parsed.scheme or "").lower() != "mtproxy":
+        return None
+    if not parsed.hostname:
+        raise ValueError("MTProxy 地址缺少主机名")
+    secret = unquote(parsed.username or "").strip()
+    if not secret:
+        raise ValueError("MTProxy 缺少密钥")
+    return parsed.hostname, parsed.port or 443, secret
 
 
 def mask_phone(phone) -> str:
@@ -268,17 +422,28 @@ class TelegramAuth:
             }
 
             resolved_url = resolve_proxy_url(self.proxy_url)
-            proxy = self.parse_proxy_url(self.proxy_url)
-            if proxy:
-                try:
-                    import python_socks  # noqa: F401
-                except ImportError:
-                    raise ImportError(
-                        "Proxy support requires python-socks[asyncio]. "
-                        "Install with: pip install 'python-socks[asyncio]'"
-                    )
-                logger.info(f"使用代理连接 Telegram: {resolved_url}")
-                kwargs["proxy"] = proxy
+            mtproxy = parse_mtproxy_url(self.proxy_url)
+            if mtproxy:
+                from telethon.network.connection import (
+                    ConnectionTcpMTProxyRandomizedIntermediate,
+                )
+
+                host, port, secret = mtproxy
+                logger.info(f"使用 MTProxy 连接 Telegram: {mask_proxy_url(resolved_url)}")
+                kwargs["connection"] = ConnectionTcpMTProxyRandomizedIntermediate
+                kwargs["proxy"] = (host, port, secret)
+            else:
+                proxy = self.parse_proxy_url(self.proxy_url)
+                if proxy:
+                    try:
+                        import python_socks  # noqa: F401
+                    except ImportError:
+                        raise ImportError(
+                            "Proxy support requires python-socks[asyncio]. "
+                            "Install with: pip install 'python-socks[asyncio]'"
+                        )
+                    logger.info(f"使用代理连接 Telegram: {mask_proxy_url(resolved_url)}")
+                    kwargs["proxy"] = proxy
 
             self.client = TelegramClient(
                 self.session_path,
