@@ -1,0 +1,29 @@
+services:
+  tgdown-webui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: tgdown-webui:latest
+    container_name: tgdown-webui
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - TZ=Asia/Shanghai
+      - TDC_DATA_DIR=/data
+      - TDC_DOWNLOADS_DIR=/downloads
+      - TDC_WEB_HOST=0.0.0.0
+      - TDC_WEB_PORT=8080
+      # 可选：给网页面板加上访问密码，防止 NAS 映射公网时被别人打开；内网使用可留空
+      - TDC_WEB_PASSWORD=
+      # 如在 NAS 上直连代理，也可在此写死或直接在 WebUI「API 与账号登录」页面填写并保存：
+      # - HTTPS_PROXY=http://192.168.1.2:7890
+    volumes:
+      # 持久化配置 (config.yml) 与 Telegram 登录会话 (session.session)
+      - ./data:/data
+      # 持久化下载目录（请改成你 NAS 上的实际存储路径，如 /volume1/downloads/tg）
+      - ./downloads:/downloads
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 如果代理服务直接跑在 NAS 宿主机上且绑定 127.0.0.1，可注释掉 ports 并启用下方 host 模式：
+    # network_mode: host

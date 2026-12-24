@@ -31,22 +31,33 @@ def _candidate_crypto_paths() -> list[str]:
     """Return candidate OpenSSL libcrypto paths ordered by preference."""
     candidates: list[str] = []
     exe_dir = Path(sys.executable).resolve().parent
-    names = (
-        "libcrypto-3-x64.dll",
-        "libcrypto-3.dll",
-        "libcrypto-1_1-x64.dll",
-        "libcrypto-1_1.dll",
-    )
-    for base in (exe_dir, exe_dir / "DLLs", Path(sys.prefix)):
-        for name in names:
-            p = base / name
-            if p.is_file():
-                candidates.append(str(p))
+    if os.name == "nt":
+        names = (
+            "libcrypto-3-x64.dll",
+            "libcrypto-3.dll",
+            "libcrypto-1_1-x64.dll",
+            "libcrypto-1_1.dll",
+        )
+        for base in (exe_dir, exe_dir / "DLLs", Path(sys.prefix)):
+            for name in names:
+                p = base / name
+                if p.is_file():
+                    candidates.append(str(p))
 
     for lib_name in ("libcrypto-3", "crypto", "ssl"):
         found = ctypes.util.find_library(lib_name)
         if found:
             candidates.append(found)
+
+    if os.name != "nt":
+        for posix_name in (
+            "libcrypto.so.3",
+            "libcrypto.so.1.1",
+            "libssl.so.3",
+            "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+            "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
+        ):
+            candidates.append(posix_name)
 
     # Deduplicate preserving order
     seen: set[str] = set()

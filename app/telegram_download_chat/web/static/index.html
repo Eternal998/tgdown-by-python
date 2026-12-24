@@ -1,0 +1,1759 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Telegram 群组/频道抓取控制台</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: #cbd5e1;
+      --border-soft: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --accent: #0284c7;
+      --accent-hover: #0369a1;
+      --green: #16a34a;
+      --amber: #d97706;
+      --red: #dc2626;
+      --pill-bg: #0f172a;
+      --pill-text: #38bdf8;
+      --radius: 10px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #111827;
+        --surface-2: #1e293b;
+        --border: #334155;
+        --border-soft: #1e293b;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-hover: #0ea5e9;
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-block-size: 100dvb;
+    }
+
+    .app-shell {
+      max-inline-size: 1200px;
+      margin-inline: auto;
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.9rem;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: safe center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 0.75rem 1rem;
+    }
+
+    .brand {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.6rem;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.2rem 0.6rem;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--muted);
+    }
+
+    .badge.online { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+    .badge.offline { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); }
+
+    .topbar-right {
+      display: flex;
+      align-items: safe center;
+      gap: 0.75rem;
+      margin-inline-start: auto;
+    }
+
+    .speed-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      background: var(--pill-bg);
+      color: var(--pill-text);
+      border: 1px solid #38bdf8;
+      border-radius: 999px;
+      padding: 0.3rem 0.85rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      font-size: 0.92rem;
+    }
+
+    /* Accessible Tabs */
+    .tablist {
+      display: flex;
+      overflow-x: auto;
+      gap: 0.25rem;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .tablist [role="tab"] {
+      position: relative;
+      flex: none;
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      padding: 0.6rem 1rem;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      min-block-size: 42px;
+    }
+
+    .tablist [role="tab"][aria-selected="true"] {
+      color: var(--accent);
+    }
+
+    .tablist [role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.85rem;
+    }
+
+    .card h2 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 700;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 0.85rem;
+    }
+
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.3rem;
+      min-inline-size: 0;
+    }
+
+    .field label {
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .grow { flex: 1 1 200px; min-inline-size: 0; }
+
+    input[type="text"],
+    input[type="password"],
+    input[type="search"],
+    input[type="number"],
+    input[type="date"],
+    select {
+      font: inherit;
+      font-size: max(1rem, 1em);
+      padding: 0.5rem 0.7rem;
+      min-block-size: 40px;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      background: var(--surface-2);
+      color: var(--text);
+      inline-size: 100%;
+    }
+
+    input:user-invalid, select:user-invalid {
+      border-color: var(--red);
+    }
+
+    input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    button {
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 600;
+      padding: 0.5rem 0.9rem;
+      min-block-size: 40px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.35rem;
+    }
+
+    button:hover:enabled { filter: brightness(0.96); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    button.primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: var(--accent);
+    }
+    button.success {
+      background: var(--green);
+      color: #ffffff;
+      border-color: var(--green);
+    }
+    button.danger {
+      background: var(--red);
+      color: #ffffff;
+      border-color: var(--red);
+    }
+
+    .checks-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.55rem 1rem;
+      align-items: center;
+    }
+
+    .check-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      cursor: pointer;
+      min-block-size: 34px;
+    }
+
+    .check-item input[type="checkbox"] {
+      inline-size: 18px;
+      block-size: 18px;
+      accent-color: var(--accent);
+      margin: 0;
+    }
+
+    .hint {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin: 0;
+    }
+
+    .status-line {
+      font-size: 0.86rem;
+      padding: 0.45rem 0.7rem;
+      border-radius: 7px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-soft);
+      word-break: break-word;
+    }
+
+    .status-line.ok { color: var(--green); border-color: color-mix(in srgb, var(--green) 40%, transparent); font-weight: 600; }
+    .status-line.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 40%, transparent); font-weight: 600; }
+    .status-line.err { color: var(--red); border-color: color-mix(in srgb, var(--red) 40%, transparent); font-weight: 600; }
+
+    details.filters {
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 0.65rem 0.85rem;
+      background: var(--surface-2);
+    }
+    details.filters summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.92rem;
+    }
+    details.filters[open] summary { margin-block-end: 0.75rem; }
+
+    /* Dual progress */
+    .progress-grid {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      gap: 0.55rem 0.75rem;
+      align-items: center;
+    }
+
+    progress {
+      inline-size: 100%;
+      block-size: 18px;
+      accent-color: var(--accent);
+    }
+
+    .mono-num {
+      font-variant-numeric: tabular-nums;
+      font-size: 0.85rem;
+      font-weight: 600;
+      min-inline-size: 140px;
+      text-align: end;
+    }
+
+    /* Responsive table */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: 320px;
+      scrollbar-gutter: stable;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      container-type: inline-size;
+    }
+
+    table {
+      inline-size: 100%;
+      border-collapse: collapse;
+      font-size: 0.86rem;
+    }
+
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      background: var(--surface-2);
+      z-index: 1;
+    }
+
+    th, td {
+      padding: 0.5rem 0.65rem;
+      border-block-end: 1px solid var(--border-soft);
+      text-align: start;
+      white-space: nowrap;
+    }
+
+    td.filename {
+      max-inline-size: 320px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    @container (width < 580px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tr {
+        margin-block-end: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.35rem;
+      }
+      td { border: none; padding: 0.25rem 0.5rem; white-space: normal; }
+    }
+
+    .log-box {
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      padding: 0.75rem;
+      border-radius: 8px;
+      block-size: 280px;
+      overflow: auto;
+      scrollbar-gutter: stable;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: 0;
+    }
+
+    /* Native modal dialogs */
+    dialog {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface);
+      color: var(--text);
+      padding: 1.1rem;
+      inline-size: min(680px, 94vw);
+      max-block-size: 86dvb;
+      box-shadow: 0 20px 50px rgb(0 0 0 / 0.35);
+    }
+
+    dialog:modal { overscroll-behavior: contain; }
+    dialog::backdrop {
+      background: rgb(15 23 42 / 0.65);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .dialog-list {
+      max-block-size: 48dvb;
+      overflow-y: auto;
+      scrollbar-gutter: stable;
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      margin-block: 0.65rem;
+    }
+
+    .dialog-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.6rem;
+      padding: 0.55rem 0.75rem;
+      border-block-end: 1px solid var(--border-soft);
+      cursor: pointer;
+    }
+    .dialog-item:hover { background: var(--surface-2); }
+
+    .qr-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 1rem;
+      background: var(--surface-2);
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+
+    .qr-frame {
+      background: #ffffff;
+      padding: 0.6rem;
+      border-radius: 10px;
+      line-height: 0;
+    }
+
+    .pw-wrap {
+      display: flex;
+      gap: 0.4rem;
+      align-items: center;
+    }
+    .pw-wrap input { flex: 1; }
+  </style>
+</head>
+<body>
+  <div class="app-shell" id="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <h1>Telegram 群组 / 频道下载器</h1>
+        <span class="badge" id="version-badge">WebUI</span>
+        <span class="badge" id="aes-badge">加速: 检测中</span>
+        <span class="badge offline" id="account-badge">账号: 检测中…</span>
+      </div>
+      <div class="topbar-right">
+        <div class="speed-pill" aria-live="polite" id="speed-pill">⚡ 0.00 MB/s</div>
+      </div>
+    </header>
+
+    <div class="tablist" role="tablist" aria-label="主功能页面" id="main-tablist">
+      <button type="button" role="tab" id="tab-btn-download" aria-selected="true">📥 下载聊天</button>
+      <button type="button" role="tab" id="tab-btn-settings" aria-selected="false">🔑 API 与账号登录</button>
+    </div>
+
+    <!-- Panel 1: Download -->
+    <div role="tabpanel" id="panel-download" aria-labelledby="tab-btn-download">
+      <div style="display:flex; flex-direction:column; gap:0.85rem;">
+        <section class="card">
+          <h2>目标频道与保存设置</h2>
+          <div class="field">
+            <label for="chat-display-input">频道 / 群组（支持选群后显示名称，也可直接输 ID / @用户名 / 链接）</label>
+            <div class="row">
+              <div class="grow">
+                <input type="text" id="chat-display-input" autocorrect="off" autocapitalize="none" spellcheck="false"
+                       placeholder="点击右侧「获取群组列表」选择，或输入 -100... / @username">
+              </div>
+              <select id="history-select" style="max-inline-size:210px;" aria-label="历史抓取群组">
+                <option value="">历史频道/群组…</option>
+              </select>
+              <button type="button" id="open-dialogs-btn">🔄 获取群组列表</button>
+            </div>
+          </div>
+
+          <div class="status-line" id="selected-chat-info">未选择目标</div>
+
+          <div class="row">
+            <div class="status-line grow" id="completion-status">⏳ 正在核验该聊天完成状态…</div>
+            <button type="button" id="check-completion-btn">🔍 核验完成度</button>
+          </div>
+
+          <div class="field">
+            <label for="downloads-dir-readonly">当前容器保存目录</label>
+            <input type="text" id="downloads-dir-readonly" readonly>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>下载内容与热切换速度参数</h2>
+          <div class="checks-grid">
+            <label class="check-item"><input type="checkbox" id="chk-media"> 下载媒体文件 (图片/视频/文档)</label>
+            <div class="row">
+              <label class="check-item"><input type="checkbox" id="chk-comments"> 抓取频道评论区</label>
+              <select id="sel-comments-limit" style="max-inline-size:145px;" aria-label="每帖评论数量上限">
+                <option value="">不限制</option>
+                <option value="10">最多 10 条/帖</option>
+                <option value="50">最多 50 条/帖</option>
+                <option value="100">最多 100 条/帖</option>
+                <option value="500">最多 500 条/帖</option>
+                <option value="1000">最多 1000 条/帖</option>
+              </select>
+            </div>
+            <label class="check-item"><input type="checkbox" id="chk-html"> 导出 HTML 交互网页</label>
+            <label class="check-item"><input type="checkbox" id="chk-pdf"> 导出 PDF 文档</label>
+            <label class="check-item"><input type="checkbox" id="chk-overwrite"> 覆盖已存在文件</label>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="hot-concurrency">并发文件数 (1-16，支持热切换)</label>
+              <input type="number" id="hot-concurrency" min="1" max="16" value="4">
+            </div>
+            <div class="field">
+              <label for="hot-connections">单文件连接数 (1-16，支持热切换)</label>
+              <input type="number" id="hot-connections" min="1" max="16" value="4">
+            </div>
+            <div class="field">
+              <label for="hot-threshold">多线程加速阈值 (MB)</label>
+              <input type="number" id="hot-threshold" min="0" max="50" step="0.5" value="0.5">
+            </div>
+            <div class="field">
+              <label for="hot-order">下载先后顺序</label>
+              <select id="hot-order">
+                <option value="images_first">先图片/文档，后视频（推荐）</option>
+                <option value="small_first">从小到大（小文件优先）</option>
+                <option value="videos_first">先视频，后图片</option>
+                <option value="default">按消息原本顺序</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="row">
+            <button type="button" id="apply-hot-btn">⚡ 热更新参数（无需停止下载）</button>
+            <span class="hint" id="hot-msg">运行中修改以上速度与顺序参数后点此按钮，1 秒内生效</span>
+          </div>
+
+          <details class="filters" id="filters-details">
+            <summary>范围、日期与高级筛选</summary>
+            <div class="grid-2">
+              <div class="field">
+                <label for="filter-last-days">最近天数（0 = 不限）</label>
+                <div class="row">
+                  <input type="number" id="filter-last-days" min="0" max="3650" value="0" style="max-inline-size:110px;">
+                  <button type="button" class="day-preset" data-days="0">全部</button>
+                  <button type="button" class="day-preset" data-days="7">近7天</button>
+                  <button type="button" class="day-preset" data-days="30">近30天</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="filter-limit">消息数量上限（0 = 不限）</label>
+                <input type="number" id="filter-limit" min="0" max="1000000" value="0">
+              </div>
+              <div class="field">
+                <label for="filter-min-date">开始日期</label>
+                <input type="date" id="filter-min-date">
+              </div>
+              <div class="field">
+                <label for="filter-max-date">结束日期</label>
+                <input type="date" id="filter-max-date">
+              </div>
+              <div class="field">
+                <label for="filter-sort">排序方式</label>
+                <select id="filter-sort">
+                  <option value="asc">正序 (从旧到新)</option>
+                  <option value="desc">倒序 (从新到旧)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="filter-split">拆分方式</label>
+                <select id="filter-split">
+                  <option value="">不拆分文件</option>
+                  <option value="month">按月拆分</option>
+                  <option value="year">按年拆分</option>
+                  <option value="topics">按话题拆分 (仅论坛话题群)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="filter-subchat">子话题 (Subchat ID / URL)</label>
+                <input type="text" id="filter-subchat" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="留空下载主聊天">
+              </div>
+              <div class="field">
+                <label for="filter-user">按发言人筛选</label>
+                <input type="text" id="filter-user" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="@username 或 user_id">
+              </div>
+            </div>
+          </details>
+
+          <div class="row">
+            <button type="button" class="success" id="start-btn">▶ 开始下载</button>
+            <button type="button" class="danger" id="stop-btn" disabled>■ 立即停止（保留断点）</button>
+            <span class="hint" id="runtime-status-text" aria-live="polite">待机中</span>
+          </div>
+
+          <div class="progress-grid">
+            <span>总大小:</span>
+            <progress id="bytes-progress" value="0" max="1000"></progress>
+            <span class="mono-num" id="bytes-label">0 B / 0 B (0.0%)</span>
+
+            <span>文件/消息:</span>
+            <progress id="count-progress" value="0" max="100"></progress>
+            <span class="mono-num" id="count-label">待机</span>
+          </div>
+        </section>
+
+        <!-- Bottom 3 Tabs -->
+        <section class="card">
+          <div class="tablist" role="tablist" aria-label="下载监控与结果" id="bottom-tablist">
+            <button type="button" role="tab" id="btab-active" aria-selected="true">正在下载 (0)</button>
+            <button type="button" role="tab" id="btab-logs" aria-selected="false">运行日志</button>
+            <button type="button" role="tab" id="btab-files" aria-selected="false">已生成文件</button>
+          </div>
+
+          <div role="tabpanel" id="bpanel-active" aria-labelledby="btab-active">
+            <div tabindex="0" role="region" aria-labelledby="active-caption" class="table-wrapper">
+              <table>
+                <caption id="active-caption" style="text-align:start; padding:0.4rem 0.65rem; color:var(--muted); font-size:0.82rem;">当前单文件并发传输状态</caption>
+                <thead>
+                  <tr>
+                    <th>消息ID</th>
+                    <th>文件名</th>
+                    <th>进度</th>
+                    <th>已传 / 总大小</th>
+                    <th>模式</th>
+                  </tr>
+                </thead>
+                <tbody id="active-tbody">
+                  <tr><td colspan="5" style="color:var(--muted);">当前无活跃单文件传输</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="bpanel-logs" aria-labelledby="btab-logs" hidden>
+            <div style="display:flex; flex-direction:column; gap:0.5rem;">
+              <div class="row">
+                <button type="button" id="clear-logs-btn">清空日志显示</button>
+                <button type="button" id="copy-logs-btn">复制全部日志</button>
+              </div>
+              <pre class="log-box" id="log-box" tabindex="0" aria-label="运行日志输出"></pre>
+            </div>
+          </div>
+
+          <div role="tabpanel" id="bpanel-files" aria-labelledby="btab-files" hidden>
+            <div style="display:flex; flex-direction:column; gap:0.65rem;">
+              <div class="row">
+                <button type="button" id="refresh-files-btn">🔄 刷新文件列表</button>
+                <span class="hint" id="files-hint"></span>
+              </div>
+              <div tabindex="0" role="region" aria-label="已生成的导出文件" class="table-wrapper">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>文件相对路径</th>
+                      <th>大小</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="files-tbody">
+                    <tr><td colspan="3" style="color:var(--muted);">点击上方刷新查看文件</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <pre class="log-box" id="preview-box" style="block-size:180px;" hidden></pre>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Panel 2: API & Auth -->
+    <div role="tabpanel" id="panel-settings" aria-labelledby="tab-btn-settings" hidden>
+      <div style="display:flex; flex-direction:column; gap:0.85rem;">
+        <section class="card">
+          <h2>1. Telegram API 凭证与网络代理</h2>
+          <p class="hint">API 凭证可在 <a href="https://my.telegram.org" target="_blank" rel="noreferrer">my.telegram.org</a> 获取；NAS 容器通常需要填代理地址才能直连 Telegram。</p>
+
+          <form id="api-form" method="POST" style="display:flex; flex-direction:column; gap:0.75rem;">
+            <div class="grid-2">
+              <div class="field">
+                <label for="api-id-input">API ID <span aria-hidden="true">*</span></label>
+                <input type="text" id="api-id-input" name="api_id" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" required placeholder="例如 12345678">
+              </div>
+              <div class="field">
+                <label for="api-hash-input">API Hash <span aria-hidden="true">*</span></label>
+                <div class="pw-wrap">
+                  <input type="password" id="api-hash-input" name="api_hash" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="已配置则留空保持不变">
+                  <button type="button" id="toggle-hash-btn" aria-pressed="false" aria-label="显示或隐藏 API Hash">👁</button>
+                </div>
+                <span class="hint" id="api-hash-hint"></span>
+              </div>
+              <div class="field">
+                <label for="proxy-url-input">代理地址（留空则无代理直连）</label>
+                <input type="text" id="proxy-url-input" name="proxy_url" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例: socks5://host.docker.internal:7890 或 http://192.168.1.2:7890">
+              </div>
+              <div class="field">
+                <label for="custom-dl-dir-input">容器内保存目录（一般留空保持 /downloads）</label>
+                <input type="text" id="custom-dl-dir-input" name="downloads_dir" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="/downloads">
+              </div>
+            </div>
+            <div class="row">
+              <button type="submit" class="primary" id="save-api-btn">💾 保存 API 与代理配置</button>
+              <button type="button" id="test-proxy-btn">🌐 测试代理连通性</button>
+            </div>
+          </form>
+          <div class="status-line" id="api-status-msg" hidden></div>
+        </section>
+
+        <section class="card">
+          <h2>2. Telegram 账号登录状态</h2>
+          <div class="status-line" id="auth-detail-line">正在检测登录状态…</div>
+          <div class="row">
+            <button type="button" id="refresh-auth-btn">🔄 刷新账号状态</button>
+            <button type="button" class="danger" id="logout-btn">退出当前账号登录</button>
+          </div>
+        </section>
+
+        <div class="grid-2">
+          <section class="card">
+            <h2>方式 A：扫码登录（推荐，免收短信验证码）</h2>
+            <p class="hint">先保存上方的 API ID / Hash 与代理，再点击生成二维码；用手机 Telegram → 设置 → 设备 → 关联桌面设备 扫码确认。</p>
+            <div class="row">
+              <button type="button" class="primary" id="qr-start-btn">📱 生成登录二维码</button>
+              <button type="button" id="qr-cancel-btn" hidden>取消扫码</button>
+            </div>
+            <div class="qr-box" id="qr-box" hidden>
+              <div class="qr-frame" id="qr-frame"></div>
+              <div class="status-line" id="qr-msg" style="inline-size:100%; text-align:center;"></div>
+              <form id="qr-2fa-form" method="POST" style="inline-size:100%; display:flex; gap:0.5rem;" hidden>
+                <input type="password" id="qr-2fa-input" autocomplete="current-password" placeholder="请输入两步验证 (2FA) 密码" required>
+                <button type="submit" class="primary">验证登录</button>
+              </form>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2>方式 B：手机号验证码登录 / 上传 Session</h2>
+            <form id="phone-form" method="POST" style="display:flex; flex-direction:column; gap:0.65rem;">
+              <div class="field">
+                <label for="phone-input">手机号（需带国际区号，如 +86...）</label>
+                <div class="row">
+                  <input type="text" id="phone-input" autocomplete="tel" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="+8613800138000" class="grow">
+                  <button type="button" id="send-code-btn">发送验证码</button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="code-input">收到的验证码</label>
+                <input type="text" id="code-input" inputmode="numeric" autocomplete="one-time-code" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="请输入 5 位验证码">
+              </div>
+              <div class="field">
+                <label for="phone-pw-input">两步验证密码（未开启则留空）</label>
+                <input type="password" id="phone-pw-input" autocomplete="current-password" placeholder="可选 2FA 密码">
+              </div>
+              <button type="submit" class="primary" id="phone-signin-btn">✅ 验证码登录</button>
+            </form>
+            <div class="status-line" id="phone-status-msg" hidden></div>
+
+            <hr style="border:none; border-block-start:1px solid var(--border-soft); inline-size:100%;">
+            <div class="field">
+              <label for="session-upload-input">已有电脑端 <code>session.session</code>？也可直接上传迁移：</label>
+              <div class="row">
+                <input type="file" id="session-upload-input" accept=".session">
+                <button type="button" id="session-upload-btn">⬆ 上传 Session</button>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Group Picker Modal Dialog -->
+  <dialog id="dialogs-modal" aria-labelledby="dialogs-modal-title">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:0.5rem;">
+      <h1 id="dialogs-modal-title" style="margin:0; font-size:1.05rem;">选择要下载的频道 / 群组</h1>
+      <button type="button" id="close-dialogs-btn" aria-label="关闭弹窗">✕ 关闭</button>
+    </div>
+    <search style="margin-block-start:0.65rem;">
+      <label for="dialogs-search" style="position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden;">搜索群组</label>
+      <input type="search" id="dialogs-search" placeholder="输入群组名称、@用户名 或 ID 筛选…" autofocus>
+    </search>
+    <div class="dialog-list" id="dialogs-list">
+      <div style="padding:1rem; color:var(--muted);">正在从 Telegram 读取列表…</div>
+    </div>
+    <p class="hint" style="margin-block-start:0.3rem;">注：选中后输入框只显示好认的群名字，底层自动绑定精确数字 ID。</p>
+  </dialog>
+
+  <!-- Optional Web Password Modal -->
+  <dialog id="web-auth-modal" aria-labelledby="web-auth-title">
+    <h1 id="web-auth-title" style="margin:0 0 0.75rem; font-size:1.05rem;">🔒 请输入 WebUI 访问密码</h1>
+    <form id="web-auth-form" method="POST" style="display:flex; flex-direction:column; gap:0.75rem;">
+      <div class="field">
+        <label for="web-pw-input">访问密码（由容器环境变量 TDC_WEB_PASSWORD 设定）</label>
+        <input type="password" id="web-pw-input" autocomplete="current-password" required autofocus>
+      </div>
+      <div class="status-line err" id="web-auth-err" hidden></div>
+      <button type="submit" class="primary">解锁进入控制台</button>
+    </form>
+  </dialog>
+
+  <script>
+    (() => {
+      const $ = (id) => document.getElementById(id);
+
+      const state = {
+        boundChatId: "",
+        boundChatName: "",
+        idToName: {},
+        nameToId: {},
+        chatsMap: {},
+        running: false,
+        logs: [],
+        dialogsCache: [],
+        qrTimer: null,
+        compTimer: null,
+        formSaveTimer: null,
+      };
+
+      function fmtBytes(bytes) {
+        let v = Math.max(0, Number(bytes || 0));
+        const units = ["B", "KB", "MB", "GB", "TB"];
+        for (const u of units) {
+          if (v < 1024 || u === "TB") {
+            return (u === "B" || u === "KB") ? `${Math.round(v)} ${u}` : `${v.toFixed(2)} ${u}`;
+          }
+          v /= 1024;
+        }
+        return `${v.toFixed(2)} TB`;
+      }
+
+      async function api(url, opts = {}) {
+        const res = await fetch(url, opts);
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 && data.auth_required) {
+          openWebAuthModal();
+          throw new Error(data.error || "需要访问密码");
+        }
+        if (!res.ok) {
+          throw new Error(data.error || `请求失败 (${res.status})`);
+        }
+        return data;
+      }
+
+      function showLine(el, text, cls = "") {
+        el.hidden = false;
+        el.className = "status-line" + (cls ? " " + cls : "");
+        el.textContent = text;
+      }
+
+      /* ---- Accessible Tabs ---- */
+      function setupTabs(tablistId, pairs) {
+        const list = $(tablistId);
+        const buttons = Array.from(list.querySelectorAll('[role="tab"]'));
+        function activate(btn) {
+          for (const [bId, pId] of pairs) {
+            const active = bId === btn.id;
+            $(bId).setAttribute("aria-selected", active ? "true" : "false");
+            $(pId).hidden = !active;
+          }
+        }
+        buttons.forEach((btn, idx) => {
+          btn.addEventListener("click", () => activate(btn));
+          btn.addEventListener("keydown", (e) => {
+            let next = -1;
+            if (e.key === "ArrowRight") next = (idx + 1) % buttons.length;
+            else if (e.key === "ArrowLeft") next = (idx - 1 + buttons.length) % buttons.length;
+            else if (e.key === "Home") next = 0;
+            else if (e.key === "End") next = buttons.length - 1;
+            if (next >= 0) {
+              e.preventDefault();
+              buttons[next].focus();
+              activate(buttons[next]);
+            }
+          });
+        });
+      }
+
+      setupTabs("main-tablist", [
+        ["tab-btn-download", "panel-download"],
+        ["tab-btn-settings", "panel-settings"],
+      ]);
+      setupTabs("bottom-tablist", [
+        ["btab-active", "bpanel-active"],
+        ["btab-logs", "bpanel-logs"],
+        ["btab-files", "bpanel-files"],
+      ]);
+
+      /* ---- Chat ID <-> Name Mapping ---- */
+      function registerMapping(tid, name) {
+        const id = String(tid || "").trim();
+        const title = String(name || "").trim();
+        if (!id || !title) return;
+        state.idToName[id] = title;
+        if (id.startsWith("-100") && id.length > 4) state.idToName[id.slice(4)] ||= title;
+        else if (/^\d+$/.test(id)) state.idToName[`-100${id}`] ||= title;
+        state.nameToId[title] = id;
+      }
+
+      function lookupName(tid) {
+        const id = String(tid || "").trim();
+        if (!id) return "";
+        if (state.idToName[id]) return state.idToName[id];
+        if (id.startsWith("-100") && state.idToName[id.slice(4)]) return state.idToName[id.slice(4)];
+        return "";
+      }
+
+      function resolveChatTarget() {
+        const txt = $("chat-display-input").value.trim();
+        if (!txt) return "";
+        if (state.boundChatId && txt === state.boundChatName) return state.boundChatId;
+        if (state.nameToId[txt]) return state.nameToId[txt];
+        return txt;
+      }
+
+      function updateSelectedInfo() {
+        const txt = $("chat-display-input").value.trim();
+        const el = $("selected-chat-info");
+        if (!txt) {
+          showLine(el, "未选择目标（可输入 @用户名/链接，或点右侧「获取群组列表」直接选群）");
+          return;
+        }
+        const resolved = resolveChatTarget();
+        const name = state.boundChatName || lookupName(resolved);
+        if (name) {
+          showLine(el, `📌 当前已选群组：${name}   |   底层编号：${resolved}`, "ok");
+        } else {
+          showLine(el, `📌 当前目标：${resolved}`);
+        }
+      }
+
+      function setSelectedChat(targetId, title = "") {
+        const tid = String(targetId || "").trim();
+        const name = String(title || "").trim() || lookupName(tid);
+        if (name && tid) {
+          registerMapping(tid, name);
+          state.boundChatId = tid;
+          state.boundChatName = name;
+          $("chat-display-input").value = name;
+        } else {
+          state.boundChatId = "";
+          state.boundChatName = "";
+          $("chat-display-input").value = tid;
+        }
+        updateSelectedInfo();
+        scheduleCompletionCheck();
+      }
+
+      function collectForm() {
+        const clRaw = $("sel-comments-limit").value;
+        return {
+          chat: resolveChatTarget(),
+          chat_names: { ...state.idToName },
+          media: $("chk-media").checked,
+          comments: $("chk-comments").checked,
+          comments_limit: clRaw ? Number(clRaw) : null,
+          html: $("chk-html").checked,
+          pdf: $("chk-pdf").checked,
+          overwrite: $("chk-overwrite").checked,
+          limit: Number($("filter-limit").value || 0),
+          last_days: Number($("filter-last-days").value || 0),
+          until: $("filter-min-date").value || "",
+          from_date: $("filter-max-date").value || "",
+          sort: $("filter-sort").value || "asc",
+          split: $("filter-split").value || "",
+          subchat: $("filter-subchat").value.trim(),
+          user: $("filter-user").value.trim(),
+          filter_expanded: $("filters-details").open,
+        };
+      }
+
+      function scheduleFormSave() {
+        clearTimeout(state.formSaveTimer);
+        state.formSaveTimer = setTimeout(() => {
+          api("/api/config/form", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(collectForm()),
+          }).catch(() => {});
+        }, 400);
+        scheduleCompletionCheck();
+      }
+
+      function scheduleCompletionCheck() {
+        clearTimeout(state.compTimer);
+        state.compTimer = setTimeout(() => runCompletionCheck(false), 220);
+      }
+
+      async function runCompletionCheck(showLoading = false) {
+        const target = resolveChatTarget();
+        const el = $("completion-status");
+        if (showLoading) showLine(el, "⏳ 正在核验本地文件与已勾选项…");
+        try {
+          const res = await api("/api/completion", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chat: target,
+              chat_name: state.boundChatName || lookupName(target),
+              options: {
+                media: $("chk-media").checked,
+                comments: $("chk-comments").checked,
+                comments_limit: $("sel-comments-limit").value ? Number($("sel-comments-limit").value) : null,
+                html: $("chk-html").checked,
+                pdf: $("chk-pdf").checked,
+                limit: Number($("filter-limit").value || 0),
+                last_days: Number($("filter-last-days").value || 0),
+                min_date: $("filter-min-date").value || "",
+                max_date: $("filter-max-date").value || "",
+                subchat: $("filter-subchat").value.trim(),
+                user: $("filter-user").value.trim(),
+                split: $("filter-split").value || "",
+              },
+            }),
+          });
+          const cls = res.state === "complete" ? "ok" : (res.state === "incomplete" ? "warn" : "");
+          showLine(el, res.headline || "状态未知", cls);
+          el.title = res.chat_dir ? `本地目录: ${res.chat_dir}` : "";
+        } catch (err) {
+          showLine(el, `核验失败: ${err.message}`, "err");
+        }
+      }
+
+      function renderRuntime(rt) {
+        state.running = Boolean(rt.running);
+        $("start-btn").disabled = state.running;
+        $("stop-btn").disabled = !state.running || Boolean(rt.stopping);
+        $("runtime-status-text").textContent = rt.status_text || "待机中";
+
+        const speed = Number(rt.speed_mbps || 0);
+        $("speed-pill").textContent = `⚡ ${speed.toFixed(2)} MB/s`;
+
+        const doneB = Number(rt.downloaded_bytes || 0);
+        const totB = Number(rt.total_bytes || 0);
+        if (totB > 0) {
+          const ratio = Math.min(1, Math.max(0, doneB / totB));
+          $("bytes-progress").max = 1000;
+          $("bytes-progress").value = Math.round(ratio * 1000);
+          $("bytes-label").textContent = `${fmtBytes(doneB)} / ${fmtBytes(totB)} (${(ratio * 100).toFixed(1)}%)`;
+        } else {
+          $("bytes-progress").value = 0;
+          $("bytes-label").textContent = "0 B / 0 B (0.0%)";
+        }
+
+        const cur = Number(rt.progress_current || 0);
+        const tot = Number(rt.progress_total || 0);
+        if (tot > 0) {
+          $("count-progress").max = tot;
+          $("count-progress").value = Math.min(cur, tot);
+          $("count-label").textContent = `已完成 ${cur.toLocaleString()} / ${tot.toLocaleString()} (${((cur / tot) * 100).toFixed(1)}%)`;
+        } else {
+          $("count-progress").max = 100;
+          $("count-progress").value = state.running ? 0 : 100;
+          $("count-label").textContent = state.running ? "进行中…" : "待机";
+        }
+
+        renderActiveFiles(rt.active_files || []);
+      }
+
+      function renderActiveFiles(files) {
+        $("btab-active").textContent = `正在下载 (${files.length})`;
+        const tbody = $("active-tbody");
+        tbody.textContent = "";
+        if (!files.length) {
+          const tr = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = 5;
+          td.style.color = "var(--muted)";
+          td.textContent = state.running ? "等待传输下一个媒体文件…" : "当前无活跃单文件传输";
+          tr.appendChild(td);
+          tbody.appendChild(tr);
+          return;
+        }
+        for (const item of files) {
+          const tr = document.createElement("tr");
+          const c = Number(item.current || 0);
+          const t = Number(item.total || 0);
+          const pct = t > 0 ? Math.min(100, (c / t) * 100) : 0;
+
+          const tdId = document.createElement("td");
+          tdId.textContent = String(item.id || "");
+
+          const tdName = document.createElement("td");
+          tdName.className = "filename";
+          tdName.textContent = String(item.name || "");
+          tdName.title = String(item.name || "");
+
+          const tdBar = document.createElement("td");
+          const prog = document.createElement("progress");
+          prog.max = 100;
+          prog.value = Math.round(pct);
+          prog.style.inlineSize = "110px";
+          tdBar.appendChild(prog);
+
+          const tdSz = document.createElement("td");
+          tdSz.textContent = t > 0 ? `${fmtBytes(c)} / ${fmtBytes(t)} (${pct.toFixed(1)}%)` : fmtBytes(c);
+
+          const tdMode = document.createElement("td");
+          tdMode.textContent = String(item.mode || "");
+
+          tr.append(tdId, tdName, tdBar, tdSz, tdMode);
+          tbody.appendChild(tr);
+        }
+      }
+
+      function appendLogLine(line) {
+        state.logs.push(line);
+        if (state.logs.length > 1500) state.logs.shift();
+        const box = $("log-box");
+        const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+        box.textContent += (box.textContent ? "\n" : "") + line;
+        if (nearBottom) box.scrollTop = box.scrollHeight;
+      }
+
+      function renderAuthBadge(auth) {
+        const badge = $("account-badge");
+        const detail = $("auth-detail-line");
+        if (auth && auth.authenticated && auth.user) {
+          const u = auth.user;
+          const label = u.username ? `${u.name} (@${u.username})` : u.name;
+          badge.className = "badge online";
+          badge.textContent = `账号: ${label}${u.premium ? " ⭐Premium" : ""}`;
+          showLine(detail, `✅ 已登录 Telegram：${label}（用户 ID: ${u.id}${u.phone ? "，手机: " + u.phone : ""}）`, "ok");
+        } else if (auth && auth.has_credentials) {
+          badge.className = "badge offline";
+          badge.textContent = "账号: 未登录";
+          showLine(detail, "⚠️ API 凭证已填，但尚未登录 Telegram 账号，请通过下方「扫码登录」或「手机号登录」完成授权。", "warn");
+        } else {
+          badge.className = "badge offline";
+          badge.textContent = "账号: 需配置 API";
+          showLine(detail, "请先在上方填写并保存 my.telegram.org 的 API ID 和 API Hash，再登录账号。", "warn");
+        }
+      }
+
+      async function loadInitialState() {
+        const data = await api("/api/state");
+        if (data.web_auth_required) {
+          openWebAuthModal();
+          return;
+        }
+        $("version-badge").textContent = `v${data.version || "0.17.0"}`;
+        $("aes-badge").textContent = `加速: ${data.aes_backend || "pyaes"}`;
+        $("downloads-dir-readonly").value = data.downloads_dir || "/downloads";
+
+        const s = data.settings || {};
+        $("api-id-input").value = s.api_id || "";
+        $("api-hash-hint").textContent = s.api_hash_set ? `当前已保存: ${s.api_hash_masked}（不修改请留空）` : "尚未配置 API Hash";
+        $("proxy-url-input").value = s.proxy_url || "";
+        $("custom-dl-dir-input").value = s.downloads_dir || "";
+        $("hot-concurrency").value = s.media_concurrency ?? 4;
+        $("hot-connections").value = s.media_parallel_connections ?? 4;
+        $("hot-threshold").value = s.media_parallel_threshold_mb ?? 0.5;
+        $("hot-order").value = s.media_download_order || "images_first";
+
+        const f = data.form_settings || {};
+        if (f.chat_names && typeof f.chat_names === "object") {
+          for (const [k, v] of Object.entries(f.chat_names)) registerMapping(k, v);
+        }
+        if (data.chats_map && typeof data.chats_map === "object") {
+          for (const [k, v] of Object.entries(data.chats_map)) {
+            const tid = String(k).startsWith("-") ? String(k) : `-100${k}`;
+            registerMapping(tid, v);
+          }
+        }
+        populateHistory(data.chats_map || {});
+
+        $("chk-media").checked = f.media !== undefined ? Boolean(f.media) : true;
+        $("chk-comments").checked = Boolean(f.comments);
+        $("sel-comments-limit").value = f.comments_limit || "";
+        $("sel-comments-limit").disabled = !$("chk-comments").checked;
+        $("chk-html").checked = Boolean(f.html);
+        $("chk-pdf").checked = Boolean(f.pdf);
+        $("chk-overwrite").checked = Boolean(f.overwrite);
+        $("filter-limit").value = Number(f.limit || 0);
+        $("filter-last-days").value = Number(f.last_days || 0);
+        $("filter-min-date").value = f.until || "";
+        $("filter-max-date").value = f.from_date || "";
+        $("filter-sort").value = f.sort || "asc";
+        $("filter-split").value = f.split || "";
+        $("filter-subchat").value = f.subchat || "";
+        $("filter-user").value = f.user || "";
+        $("filters-details").open = Boolean(f.filter_expanded);
+
+        setSelectedChat(f.chat || "");
+        renderAuthBadge(data.auth);
+        renderRuntime(data.runtime || {});
+
+        if (Array.isArray(data.logs)) {
+          $("log-box").textContent = data.logs.join("\n");
+          $("log-box").scrollTop = $("log-box").scrollHeight;
+        }
+        if (data.qr && data.qr.status === "pending") {
+          applyQrState(data.qr);
+        }
+
+        connectSSE();
+        refreshFiles();
+      }
+
+      function populateHistory(chatsMap) {
+        const sel = $("history-select");
+        sel.textContent = "";
+        const def = document.createElement("option");
+        def.value = "";
+        def.textContent = "历史频道/群组…";
+        sel.appendChild(def);
+        for (const [cid, title] of Object.entries(chatsMap)) {
+          const tid = String(cid).startsWith("-") ? String(cid) : `-100${cid}`;
+          registerMapping(tid, title);
+          const opt = document.createElement("option");
+          opt.value = tid;
+          opt.textContent = title ? `${title} (${tid})` : tid;
+          opt.dataset.title = title || "";
+          sel.appendChild(opt);
+        }
+      }
+
+      function connectSSE() {
+        const es = new EventSource("/api/events");
+        es.addEventListener("state", (e) => renderRuntime(JSON.parse(e.data)));
+        es.addEventListener("progress", (e) => renderRuntime(JSON.parse(e.data)));
+        es.addEventListener("speed", (e) => {
+          const d = JSON.parse(e.data);
+          $("speed-pill").textContent = `⚡ ${Number(d.speed_mbps || 0).toFixed(2)} MB/s`;
+          if (d.total_bytes > 0) {
+            const r = Math.min(1, d.downloaded_bytes / d.total_bytes);
+            $("bytes-progress").value = Math.round(r * 1000);
+            $("bytes-label").textContent = `${fmtBytes(d.downloaded_bytes)} / ${fmtBytes(d.total_bytes)} (${(r * 100).toFixed(1)}%)`;
+          }
+          renderActiveFiles(d.active_files || []);
+        });
+        es.addEventListener("log", (e) => appendLogLine(JSON.parse(e.data).line));
+        es.addEventListener("finished", (e) => {
+          renderRuntime(JSON.parse(e.data));
+          runCompletionCheck(true);
+          refreshFiles();
+        });
+        es.addEventListener("qr", (e) => applyQrState(JSON.parse(e.data)));
+      }
+
+      /* ---- Native Modal Dialogs ---- */
+      function setupLightDismiss(dialog) {
+        if ("closedBy" in HTMLDialogElement.prototype) {
+          dialog.setAttribute("closedby", "any");
+          return;
+        }
+        const outside = (e) => {
+          const r = dialog.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let downOut = false;
+        dialog.addEventListener("pointerdown", (e) => { downOut = outside(e); });
+        dialog.addEventListener("pointerup", (e) => { if (downOut && outside(e)) dialog.close(); });
+      }
+
+      const dialogsModal = $("dialogs-modal");
+      const webAuthModal = $("web-auth-modal");
+      setupLightDismiss(dialogsModal);
+
+      function openWebAuthModal() {
+        if (!webAuthModal.open) webAuthModal.showModal();
+      }
+
+      $("web-auth-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("web-auth-err").hidden = true;
+        try {
+          await api("/api/web-login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: $("web-pw-input").value }),
+          });
+          webAuthModal.close();
+          await loadInitialState();
+        } catch (err) {
+          showLine($("web-auth-err"), err.message, "err");
+        }
+      });
+
+      function renderDialogsList(filter = "") {
+        const list = $("dialogs-list");
+        list.textContent = "";
+        const kw = filter.trim().toLowerCase();
+        const filtered = state.dialogsCache.filter((item) =>
+          !kw || `${item.title} ${item.username} ${item.id} ${item.type}`.toLowerCase().includes(kw)
+        );
+        if (!filtered.length) {
+          const div = document.createElement("div");
+          div.style.padding = "1rem";
+          div.style.color = "var(--muted)";
+          div.textContent = "没有匹配的群组/频道";
+          list.appendChild(div);
+          return;
+        }
+        for (const item of filtered) {
+          const row = document.createElement("div");
+          row.className = "dialog-item";
+          row.tabIndex = 0;
+          row.setAttribute("role", "button");
+
+          const left = document.createElement("div");
+          const titleEl = document.createElement("div");
+          titleEl.style.fontWeight = "600";
+          titleEl.textContent = `[${item.type}] ${item.title}`;
+          const subEl = document.createElement("div");
+          subEl.className = "hint";
+          subEl.textContent = `ID: ${item.id}${item.username ? " · " + item.username : ""}`;
+          left.append(titleEl, subEl);
+
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = "选择";
+          const pick = () => {
+            setSelectedChat(item.id, item.title);
+            scheduleFormSave();
+            dialogsModal.close();
+          };
+          btn.addEventListener("click", (ev) => { ev.stopPropagation(); pick(); });
+          row.addEventListener("click", pick);
+          row.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); }
+          });
+
+          row.append(left, btn);
+          list.appendChild(row);
+        }
+      }
+
+      $("open-dialogs-btn").addEventListener("click", async () => {
+        dialogsModal.showModal();
+        $("dialogs-list").textContent = "正在从已登录 Telegram 账号读取群组列表…";
+        try {
+          const data = await api("/api/dialogs");
+          state.dialogsCache = data.items || [];
+          const newMap = {};
+          for (const it of state.dialogsCache) {
+            registerMapping(it.id, it.title);
+            newMap[it.id] = it.title;
+          }
+          populateHistory(newMap);
+          renderDialogsList($("dialogs-search").value);
+        } catch (err) {
+          $("dialogs-list").textContent = "";
+          const errDiv = document.createElement("div");
+          errDiv.style.padding = "1rem";
+          errDiv.style.color = "var(--red)";
+          errDiv.textContent = err.message;
+          $("dialogs-list").appendChild(errDiv);
+        }
+      });
+
+      $("close-dialogs-btn").addEventListener("click", () => dialogsModal.close());
+      $("dialogs-search").addEventListener("input", (e) => renderDialogsList(e.target.value));
+
+      /* ---- Form Events ---- */
+      $("chat-display-input").addEventListener("input", () => {
+        const t = $("chat-display-input").value.trim();
+        if (!t) {
+          state.boundChatId = "";
+          state.boundChatName = "";
+        } else if (state.boundChatId && t !== state.boundChatName) {
+          if (state.nameToId[t]) {
+            state.boundChatId = state.nameToId[t];
+            state.boundChatName = t;
+          } else {
+            state.boundChatId = "";
+            state.boundChatName = "";
+          }
+        }
+        updateSelectedInfo();
+        scheduleFormSave();
+      });
+
+      $("history-select").addEventListener("change", (e) => {
+        const opt = e.target.selectedOptions[0];
+        if (!opt || !opt.value) return;
+        setSelectedChat(opt.value, opt.dataset.title || "");
+        scheduleFormSave();
+      });
+
+      $("chk-comments").addEventListener("change", () => {
+        $("sel-comments-limit").disabled = !$("chk-comments").checked;
+        scheduleFormSave();
+      });
+
+      for (const id of [
+        "chk-media", "sel-comments-limit", "chk-html", "chk-pdf", "chk-overwrite",
+        "filter-last-days", "filter-limit", "filter-min-date", "filter-max-date",
+        "filter-sort", "filter-split", "filter-subchat", "filter-user",
+      ]) {
+        $(id).addEventListener("change", scheduleFormSave);
+      }
+      $("filters-details").addEventListener("toggle", scheduleFormSave);
+
+      document.querySelectorAll(".day-preset").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("filter-last-days").value = btn.dataset.days;
+          scheduleFormSave();
+        });
+      });
+
+      $("check-completion-btn").addEventListener("click", () => runCompletionCheck(true));
+
+      $("apply-hot-btn").addEventListener("click", async () => {
+        try {
+          await api("/api/config/hot", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              media_concurrency: Number($("hot-concurrency").value || 4),
+              media_parallel_connections: Number($("hot-connections").value || 4),
+              media_parallel_threshold_mb: Number($("hot-threshold").value || 0.5),
+              media_download_order: $("hot-order").value || "images_first",
+            }),
+          });
+          $("hot-msg").textContent = "✅ 已热更新参数（新文件与并发槽位 1 秒内生效）";
+          $("hot-msg").style.color = "var(--green)";
+        } catch (err) {
+          $("hot-msg").textContent = `热更新失败: ${err.message}`;
+          $("hot-msg").style.color = "var(--red)";
+        }
+      });
+
+      $("start-btn").addEventListener("click", async () => {
+        const form = collectForm();
+        if (!form.chat) {
+          alert("请先选择或输入要下载的频道/群组！");
+          return;
+        }
+        try {
+          $("log-box").textContent = "";
+          state.logs = [];
+          const rt = await api("/api/download/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(form),
+          });
+          renderRuntime(rt);
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+
+      $("stop-btn").addEventListener("click", async () => {
+        try {
+          const rt = await api("/api/download/stop", { method: "POST" });
+          renderRuntime(rt);
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+
+      $("clear-logs-btn").addEventListener("click", () => {
+        state.logs = [];
+        $("log-box").textContent = "";
+      });
+      $("copy-logs-btn").addEventListener("click", async () => {
+        await navigator.clipboard.writeText($("log-box").textContent || "");
+      });
+
+      /* ---- Generated Files ---- */
+      async function refreshFiles() {
+        try {
+          const data = await api("/api/files");
+          const files = data.files || [];
+          $("btab-files").textContent = `已生成文件 (${files.length})`;
+          $("files-hint").textContent = `保存目录: ${data.downloads_dir || "/downloads"}`;
+          const tbody = $("files-tbody");
+          tbody.textContent = "";
+          if (!files.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 3;
+            td.style.color = "var(--muted)";
+            td.textContent = "暂无已生成文件";
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+          }
+          for (const f of files) {
+            const tr = document.createElement("tr");
+            const tdPath = document.createElement("td");
+            tdPath.className = "filename";
+            tdPath.textContent = f.rel_path;
+            tdPath.title = f.rel_path;
+
+            const tdSz = document.createElement("td");
+            tdSz.textContent = fmtBytes(f.size);
+
+            const tdAct = document.createElement("td");
+            const row = document.createElement("div");
+            row.className = "row";
+
+            const prevBtn = document.createElement("button");
+            prevBtn.type = "button";
+            prevBtn.textContent = "预览";
+            prevBtn.addEventListener("click", async () => {
+              const p = await api(`/api/files/preview?path=${encodeURIComponent(f.rel_path)}`);
+              $("preview-box").hidden = false;
+              $("preview-box").textContent = p.preview || "";
+            });
+
+            const dlLink = document.createElement("a");
+            dlLink.href = `/api/files/download?path=${encodeURIComponent(f.rel_path)}`;
+            dlLink.textContent = "⬇ 下载";
+            dlLink.style.padding = "0.25rem 0.55rem";
+
+            row.append(prevBtn, dlLink);
+            if (f.rel_path.endsWith(".html") || f.rel_path.endsWith(".pdf")) {
+              const viewA = document.createElement("a");
+              viewA.href = `/api/files/download?path=${encodeURIComponent(f.rel_path)}&inline=1`;
+              viewA.target = "_blank";
+              viewA.textContent = "🌐 打开";
+              viewA.style.padding = "0.25rem 0.55rem";
+              row.appendChild(viewA);
+            }
+            tdAct.appendChild(row);
+            tr.append(tdPath, tdSz, tdAct);
+            tbody.appendChild(tr);
+          }
+        } catch {}
+      }
+      $("refresh-files-btn").addEventListener("click", refreshFiles);
+
+      /* ---- Settings, Proxy & Auth ---- */
+      $("toggle-hash-btn").addEventListener("click", () => {
+        const inp = $("api-hash-input");
+        const show = inp.type === "password";
+        inp.type = show ? "text" : "password";
+        $("toggle-hash-btn").setAttribute("aria-pressed", show ? "true" : "false");
+      });
+
+      $("api-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const res = await api("/api/config/api", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              api_id: $("api-id-input").value.trim(),
+              api_hash: $("api-hash-input").value.trim(),
+              proxy_url: $("proxy-url-input").value.trim(),
+              downloads_dir: $("custom-dl-dir-input").value.trim(),
+            }),
+          });
+          $("downloads-dir-readonly").value = res.downloads_dir;
+          $("api-hash-input").value = "";
+          showLine($("api-status-msg"), "✅ API 与代理配置已保存！", "ok");
+          const auth = await api("/api/auth/status");
+          renderAuthBadge(auth);
+        } catch (err) {
+          showLine($("api-status-msg"), `保存失败: ${err.message}`, "err");
+        }
+      });
+
+      $("test-proxy-btn").addEventListener("click", async () => {
+        showLine($("api-status-msg"), "⏳ 正在测试连接 Telegram 服务器…");
+        try {
+          const res = await api("/api/config/proxy-test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ proxy_url: $("proxy-url-input").value.trim() }),
+          });
+          showLine($("api-status-msg"), `✅ ${res.message}`, "ok");
+        } catch (err) {
+          showLine($("api-status-msg"), `❌ ${err.message}`, "err");
+        }
+      });
+
+      $("refresh-auth-btn").addEventListener("click", async () => {
+        showLine($("auth-detail-line"), "⏳ 正在向 Telegram 验证账号会话…");
+        try {
+          const auth = await api("/api/auth/status");
+          renderAuthBadge(auth);
+        } catch (err) {
+          showLine($("auth-detail-line"), err.message, "err");
+        }
+      });
+
+      $("logout-btn").addEventListener("click", async () => {
+        if (!confirm("确定要退出并删除当前容器中的 Telegram 登录会话吗？")) return;
+        try {
+          await api("/api/auth/logout", { method: "POST" });
+          const auth = await api("/api/auth/status");
+          renderAuthBadge(auth);
+        } catch (err) {
+          alert(err.message);
+        }
+      });
+
+      /* ---- QR Login ---- */
+      function applyQrState(q) {
+        if (!q || q.status === "idle") {
+          $("qr-box").hidden = true;
+          $("qr-cancel-btn").hidden = true;
+          return;
+        }
+        $("qr-box").hidden = false;
+        $("qr-cancel-btn").hidden = q.status === "authorized" || q.status === "error";
+        if (q.qr_svg) {
+          $("qr-frame").textContent = "";
+          const img = document.createElement("img");
+          img.width = 220;
+          img.height = 220;
+          img.alt = "Telegram 登录二维码";
+          img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(q.qr_svg);
+          $("qr-frame").appendChild(img);
+          $("qr-frame").hidden = false;
+        } else {
+          $("qr-frame").hidden = true;
+        }
+
+        const cls = q.status === "authorized" ? "ok" : (q.status === "error" ? "err" : (q.status === "need_2fa" ? "warn" : ""));
+        const errText = q.password_error ? `（${q.password_error}）` : "";
+        showLine($("qr-msg"), (q.message || "") + errText, cls);
+        $("qr-2fa-form").hidden = q.status !== "need_2fa";
+
+        if (q.status === "authorized") {
+          clearInterval(state.qrTimer);
+          state.qrTimer = null;
+          api("/api/auth/status").then(renderAuthBadge).catch(() => {});
+        }
+      }
+
+      $("qr-start-btn").addEventListener("click", async () => {
+        try {
+          const q = await api("/api/auth/qr/start", { method: "POST" });
+          applyQrState(q);
+          clearInterval(state.qrTimer);
+          state.qrTimer = setInterval(async () => {
+            try {
+              const cur = await api("/api/auth/qr/status");
+              applyQrState(cur);
+              if (["idle", "authorized", "error"].includes(cur.status)) {
+                clearInterval(state.qrTimer);
+                state.qrTimer = null;
+              }
+            } catch {}
+          }, 1500);
+        } catch (err) {
+          $("qr-box").hidden = false;
+          showLine($("qr-msg"), err.message, "err");
+        }
+      });
+
+      $("qr-cancel-btn").addEventListener("click", async () => {
+        clearInterval(state.qrTimer);
+        state.qrTimer = null;
+        await api("/api/auth/qr/cancel", { method: "POST" }).catch(() => {});
+        $("qr-box").hidden = true;
+        $("qr-cancel-btn").hidden = true;
+      });
+
+      $("qr-2fa-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          const q = await api("/api/auth/qr/password", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: $("qr-2fa-input").value }),
+          });
+          $("qr-2fa-input").value = "";
+          applyQrState(q);
+        } catch (err) {
+          showLine($("qr-msg"), err.message, "err");
+        }
+      });
+
+      /* ---- Phone Login & Session Upload ---- */
+      $("send-code-btn").addEventListener("click", async () => {
+        const phone = $("phone-input").value.trim();
+        showLine($("phone-status-msg"), "⏳ 正在发送验证码…");
+        try {
+          const res = await api("/api/auth/phone/code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ phone }),
+          });
+          showLine($("phone-status-msg"), `✅ ${res.message}`, "ok");
+          $("code-input").focus();
+        } catch (err) {
+          showLine($("phone-status-msg"), `❌ ${err.message}`, "err");
+        }
+      });
+
+      $("phone-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showLine($("phone-status-msg"), "⏳ 正在验证登录…");
+        try {
+          const res = await api("/api/auth/phone/signin", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              phone: $("phone-input").value.trim(),
+              code: $("code-input").value.trim(),
+              password: $("phone-pw-input").value,
+            }),
+          });
+          $("code-input").value = "";
+          $("phone-pw-input").value = "";
+          showLine($("phone-status-msg"), `✅ 登录成功！欢迎 ${res.user?.name || ""}`, "ok");
+          const auth = await api("/api/auth/status");
+          renderAuthBadge(auth);
+        } catch (err) {
+          showLine($("phone-status-msg"), `❌ ${err.message}`, "err");
+        }
+      });
+
+      $("session-upload-btn").addEventListener("click", async () => {
+        const file = $("session-upload-input").files[0];
+        if (!file) {
+          alert("请先选择 session.session 文件");
+          return;
+        }
+        const fd = new FormData();
+        fd.append("file", file);
+        try {
+          const auth = await api("/api/auth/upload-session", { method: "POST", body: fd });
+          renderAuthBadge(auth);
+          showLine($("phone-status-msg"), "✅ 会话文件上传成功！", "ok");
+        } catch (err) {
+          showLine($("phone-status-msg"), `❌ ${err.message}`, "err");
+        }
+      });
+
+      loadInitialState().catch((err) => {
+        console.error(err);
+      });
+    })();
+  </script>
+</body>
+</html>

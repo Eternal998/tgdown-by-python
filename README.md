@@ -16,6 +16,21 @@
 
 ## 使用方法
 
+### 方式一：Windows 桌面版
 1. 双击根目录下的 `启动Telegram下载器.vbs`（或 `telegram-download-chat-gui.vbs`）启动程序。
 2. 首次使用可在「账号与设置」页配置代理（默认自动读取系统代理）、Telegram API 凭证并扫码或验证码登录。
 3. 账号会话默认保存在 `%APPDATA%\telegram-download-chat\`，不会存放在本软件目录内。
+
+### 方式二：NAS Docker Compose + WebUI 部署
+1. 在 NAS 上拉取代码（或下载源码压缩包解压到 NAS 目录）：
+   ```bash
+   git clone https://github.com/Eternal998/tgdown-by-python.git
+   cd tgdown-by-python
+   ```
+2. 按需修改 `docker-compose.yml` 中的下载目录映射（如 `- /volume1/downloads/tg:/downloads`）和可选的网页访问密码 `TDC_WEB_PASSWORD`。
+3. 启动容器：
+   ```bash
+   docker compose up -d --build
+   ```
+4. 浏览器打开 `http://你的NAS_IP:8080`，在「API 与账号登录」页填写代理、Telegram `api_id` / `api_hash`，随后直接使用网页扫码、手机号验证码或上传 `session.session` 登录即可开始抓取下载。
+5. 配置 `config.yml` 和会话 `session.session` 保存在 `/data` 挂载目录中，重建容器不掉登录。

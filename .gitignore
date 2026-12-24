@@ -9,5 +9,6 @@ __pycache__/
 .env
 config.yml
 config.json
+data/
 downloads/
 logs/

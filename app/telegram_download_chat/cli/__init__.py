@@ -294,6 +294,11 @@ def main() -> int:
             )
         )
 
+    if len(sys.argv) >= 2 and sys.argv[1] in ("web", "webui"):
+        from telegram_download_chat.web.server import main as web_main
+
+        return web_main(sys.argv[2:])
+
     if (len(sys.argv) >= 2 and sys.argv[1] == "gui") or len(sys.argv) == 1:
         if gui_main is not None:
             try:

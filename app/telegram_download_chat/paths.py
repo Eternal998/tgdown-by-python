@@ -8,11 +8,19 @@ from typing import Any, Dict
 
 def get_app_dir() -> Path:
     """
-    Get the application directory based on the OS.
+    Get the application directory based on env override or the OS.
 
     Returns:
         Path: Path to the application directory
     """
+    env_dir = (
+        os.environ.get("TDC_DATA_DIR")
+        or os.environ.get("TELEGRAM_DOWNLOAD_CHAT_DATA_DIR")
+        or ""
+    ).strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+
     if sys.platform == "win32":
         base_dir = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
     elif sys.platform == "darwin":
@@ -24,7 +32,12 @@ def get_app_dir() -> Path:
 
 
 def get_downloads_dir() -> Path:
-    """Return the configured downloads directory, or the default app downloads dir."""
+    """Return the configured downloads directory, env override, or default app downloads dir."""
+    env_dl = (
+        os.environ.get("TDC_DOWNLOADS_DIR")
+        or os.environ.get("TELEGRAM_DOWNLOAD_CHAT_DOWNLOADS_DIR")
+        or ""
+    ).strip()
     try:
         config_path = get_default_config_path()
         if config_path.exists():
@@ -34,9 +47,14 @@ def get_downloads_dir() -> Path:
                 data = yaml.safe_load(f) or {}
             custom_dir = (data.get("settings") or {}).get("downloads_dir")
             if isinstance(custom_dir, str) and custom_dir.strip():
-                return Path(custom_dir.strip()).expanduser()
+                val = custom_dir.strip()
+                # Ignore Windows drive paths when running inside Linux/macOS containers
+                if not (os.name != "nt" and len(val) >= 2 and val[1] == ":"):
+                    return Path(val).expanduser()
     except Exception:
         pass
+    if env_dl:
+        return Path(env_dl).expanduser()
     return get_app_dir() / "downloads"
 
 
@@ -70,6 +88,7 @@ def ensure_app_dirs() -> None:
     dirs = [
         app_dir,
         app_dir / "downloads",
+        get_downloads_dir(),
     ]
 
     for directory in dirs:
