@@ -34,3 +34,12 @@
    ```
 4. 浏览器打开 `http://你的NAS_IP:8080`，在「API 与账号登录」页填写代理、Telegram `api_id` / `api_hash`，随后直接使用网页扫码、手机号验证码或上传 `session.session` 登录即可开始抓取下载。
 5. 配置 `config.yml` 和会话 `session.session` 保存在 `/data` 挂载目录中，重建容器不掉登录。
+
+## 版本管理与镜像回滚
+
+- 本仓库遵循语义化版本（`vMAJOR.MINOR.PATCH`），每次发布同步更新 `app/version.txt`、`app/telegram_download_chat/_version.py`、`app/telegram_download_chat/__init__.py`、`CHANGELOG.md` 与 Git 标签 `vX.Y.Z`。
+- 推送 `vX.Y.Z` 标签后，GitHub Actions 会自动构建多架构镜像并发布对应 GitHub Release，可在 Docker Compose 中固定版本便于回滚：
+  - 最新版：`ghcr.io/eternal998/tgdown-by-python:latest`
+  - 指定版本：`ghcr.io/eternal998/tgdown-by-python:0.18.0`
+  - 次版本滚动：`ghcr.io/eternal998/tgdown-by-python:0.18`
+- 历史变更详见 [CHANGELOG.md](./CHANGELOG.md)。
