@@ -139,6 +139,8 @@ def _build_cmd_args(form: Dict[str, Any]) -> List[str]:
 
     if form.get("overwrite"):
         args.append("--overwrite")
+    if form.get("no_attachments_dir"):
+        args.append("--no-attachments-dir")
     if form.get("media"):
         args.append("--media")
     if form.get("html"):

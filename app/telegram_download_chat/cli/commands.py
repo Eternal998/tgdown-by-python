@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -25,6 +27,7 @@ from telegram_download_chat.core.completion import (
 from telegram_download_chat.core.stt import TranscriptCache, transcribe_messages
 from telegram_download_chat.core.topics import (
     GENERAL_KEY,
+    GENERAL_TITLE,
     fetch_forum_topics,
     group_messages_by_topic,
     slugify_topic,
@@ -659,6 +662,42 @@ def media_failure_warning(result: Dict[str, Any]) -> str:
     return text
 
 
+def _resolve_topic_dir_name(
+    parent_dir: Path, title: str, key: Any, *, preserve_name: bool
+) -> str:
+    """Resolve a topic subfolder name, reusing an existing folder when possible."""
+    if key == GENERAL_KEY:
+        slug = GENERAL_KEY
+        cleaned = GENERAL_TITLE
+    else:
+        slug = slugify_topic(title, int(key))
+        cleaned = re.sub(r'[\\/:*?"<>|]', "_", (title or "").strip()).strip(". ")
+        cleaned = cleaned[:100].rstrip(". ") or slug
+
+    if not preserve_name:
+        return slug
+
+    if parent_dir.is_dir():
+        targets = {cleaned.lower(), slug.lower()}
+        if key == GENERAL_KEY:
+            targets.add("general")
+        ci_match: Optional[str] = None
+        try:
+            with os.scandir(parent_dir) as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name == cleaned:
+                        return entry.name
+                    if ci_match is None and entry.name.lower() in targets:
+                        ci_match = entry.name
+        except OSError:
+            pass
+        if ci_match is not None:
+            return ci_match
+    return cleaned
+
+
 async def process_chat_download(
     downloader: TelegramChatDownloader,
     chat_identifier: Any,
@@ -681,6 +720,7 @@ async def process_chat_download(
         if str(p).strip()
     ]
     downloader._external_media_index = None
+    downloader._no_attachments_dir = bool(getattr(args, "no_attachments_dir", False))
 
     if args.output:
         output_path_user = Path(args.output).resolve()
@@ -1019,10 +1059,11 @@ async def process_chat_download(
                 ext = output_path.suffix or ".json"
 
                 for key, (title, msgs) in grouped.items():
-                    slug = (
-                        GENERAL_KEY
-                        if key == GENERAL_KEY
-                        else slugify_topic(title, int(key))
+                    slug = _resolve_topic_dir_name(
+                        output_path.parent,
+                        title,
+                        key,
+                        preserve_name=bool(getattr(args, "no_attachments_dir", False)),
                     )
                     topic_dir = output_path.parent / slug
                     topic_dirs[key] = topic_dir

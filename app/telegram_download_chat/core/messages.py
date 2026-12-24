@@ -401,9 +401,13 @@ class MessagesMixin:
     def get_attachments_dir(self, output_file: Path) -> Path:
         """Get the attachments directory path for a given output file.
 
-        Returns <output_file_parent>/attachments — a sibling of the message
-        files inside the chat's own directory.
+        By default returns ``<output_file_parent>/attachments``. When
+        ``_no_attachments_dir`` is enabled (``--no-attachments-dir``), returns
+        ``<output_file_parent>`` directly so category folders sit straight
+        under the chat or topic folder.
         """
+        if getattr(self, "_no_attachments_dir", False):
+            return output_file.parent
         return output_file.parent / "attachments"
 
     async def save_messages(

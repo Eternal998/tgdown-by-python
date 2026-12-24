@@ -41,6 +41,7 @@ class CLIOptions:
     export_pdf: bool = False
     media_placeholders: bool = False
     no_fast_download: bool = False
+    no_attachments_dir: bool = False
     skip_dirs: List[str] = field(default_factory=list)
     comments: bool = False
     comments_limit: Optional[int] = None
@@ -175,6 +176,15 @@ def parse_args(argv: Optional[list[str]] = None) -> CLIOptions:
         help=(
             "Disable parallel multi-connection media downloads "
             "(use single-stream Telethon downloader)"
+        ),
+    )
+    parser.add_argument(
+        "--no-attachments-dir",
+        action="store_true",
+        help=(
+            "Save media category folders directly under the chat/topic folder "
+            "without an intermediate attachments/ directory, preserving original "
+            "topic folder names when --split topics is used"
         ),
     )
     parser.add_argument(

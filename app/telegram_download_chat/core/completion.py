@@ -274,6 +274,24 @@ def _collect_export_folders(chat_dir: Path, output_file: str = "") -> List[Tuple
         )
         if jsons:
             folders.append((chat_dir, jsons))
+        try:
+            with os.scandir(chat_dir) as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if entry.name == "attachments":
+                        continue
+                    sub_dir = Path(entry.path)
+                    sub_jsons = sorted(
+                        p
+                        for p in sub_dir.glob("*.json")
+                        if p.name != STATUS_FILENAME
+                        and (p.stem == stem or p.stem.startswith(f"{stem}_"))
+                    )
+                    if sub_jsons:
+                        folders.append((sub_dir, sub_jsons))
+        except OSError:
+            pass
         return folders
 
     root_jsons = sorted(
@@ -363,6 +381,8 @@ def inspect_chat_completion(
     seen_att_dirs: Set[Path] = set()
     for folder, jsons in export_folders:
         att_dir = folder / "attachments"
+        if not att_dir.is_dir():
+            att_dir = folder
         disk_files, part_cnt = _scan_dir_files(att_dir)
         if att_dir not in seen_att_dirs:
             part_files_total += part_cnt
