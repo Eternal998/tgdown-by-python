@@ -166,6 +166,9 @@ def _build_cmd_args(form: Dict[str, Any]) -> List[str]:
         if not cand.is_dir():
             raise ValueError(f"参考目录不存在: {skip_dir_raw}")
         args.extend(["--skip-dir", str(cand)])
+        if form.get("save_to_skip_dir") and not output_path and cand != root:
+            stem = f"messages_subchat_{subchat}" if subchat else "messages"
+            args.extend(["--output", str(cand / f"{stem}.json")])
 
     return args
 
@@ -1074,6 +1077,14 @@ def create_app(web_password: str = ""):
         target = str(body.get("chat") or "").strip()
         chat_name = str(body.get("chat_name") or "").strip()
         output_file = str(body.get("output") or "").strip()
+        skip_dir_raw = str(body.get("skip_dir") or "").strip()
+        if not output_file and body.get("save_to_skip_dir") and skip_dir_raw:
+            try:
+                cand = _safe_dir_under_downloads(skip_dir_raw)
+                if cand != get_downloads_dir().resolve():
+                    output_file = str(cand / "messages.json")
+            except FileNotFoundError:
+                pass
         opts = body.get("options") or {}
         base_dir = get_downloads_dir()
         res = await asyncio.to_thread(

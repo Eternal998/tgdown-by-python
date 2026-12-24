@@ -523,6 +523,10 @@
               <button type="button" id="scan-skip-dir-btn">🔍 检测文件</button>
               <button type="button" id="clear-skip-dir-btn">✕ 清除</button>
             </div>
+            <label class="check-item" style="margin-block-start:0.25rem;">
+              <input type="checkbox" id="chk-save-to-skip-dir" checked>
+              同时将新下载文件保存到该群目录（写入其 attachments/，不再另建重复群文件夹；选下载根目录时自动忽略）
+            </label>
             <div class="status-line" id="skip-dir-status" hidden></div>
           </div>
         </section>
@@ -1072,6 +1076,7 @@
           chat_names: { ...state.idToName },
           skip_dir: state.skipDir || "",
           chat_skip_dirs: { ...state.chatSkipDirs },
+          save_to_skip_dir: $("chk-save-to-skip-dir").checked,
           media: $("chk-media").checked,
           comments: $("chk-comments").checked,
           comments_limit: clRaw ? Number(clRaw) : null,
@@ -1118,6 +1123,8 @@
             body: JSON.stringify({
               chat: target,
               chat_name: state.boundChatName || lookupName(target),
+              skip_dir: state.skipDir || "",
+              save_to_skip_dir: $("chk-save-to-skip-dir").checked,
               options: {
                 media: $("chk-media").checked,
                 comments: $("chk-comments").checked,
@@ -1309,6 +1316,7 @@
           state.chatSkipDirs[f.chat] = f.skip_dir;
         }
         state.skipDir = f.skip_dir || "";
+        $("chk-save-to-skip-dir").checked = f.save_to_skip_dir !== undefined ? Boolean(f.save_to_skip_dir) : true;
         renderSkipDirDisplay();
         if (state.skipDir) {
           showLine($("skip-dir-status"), `已记住参考目录：${state.skipDir === "." ? "下载根目录" : state.skipDir}（点击「检测文件」可查看实时文件数）`);
@@ -1630,6 +1638,7 @@
 
       for (const id of [
         "chk-media", "sel-comments-limit", "chk-html", "chk-pdf", "chk-overwrite",
+        "chk-save-to-skip-dir",
         "filter-last-days", "filter-limit", "filter-min-date", "filter-max-date",
         "filter-sort", "filter-split", "filter-subchat", "filter-user",
       ]) {
