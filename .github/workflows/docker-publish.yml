@@ -81,6 +81,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify fnOS offline packages before tagging
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: bash .github/scripts/package-fnos.sh "ghcr.io/eternal998/tgdown-by-python:sha-${GITHUB_SHA:0:7}" "$RUNNER_TEMP/fnos-check"
+
   release:
     needs: build-and-push
     if: startsWith(github.ref, 'refs/tags/v')
@@ -107,26 +112,7 @@ jobs:
           cp docker-compose.fnos.yml dist/
           git archive --format=zip --prefix="tgdown-$tag/" -o "dist/tgdown-windows-x64-$tag.zip" HEAD \
             app runtime '*.vbs' '*.cmd' icon.ico README.md CHANGELOG.md
-          for arch in amd64 arm64; do
-            docker pull --platform "linux/$arch" "$image"
-            archive="dist/tgdown-fnos-linux-$arch-$tag.tar.gz"
-            docker image save "$image" | gzip -1 > "$archive"
-            docker image rm "$image"
-            docker load -i "$archive"
-            test "$(docker image inspect --format '{{.Architecture}}' "$image")" = "$arch"
-            cid=$(docker run -d --pull never --network none --platform "linux/$arch" "$image")
-            ready=false
-            for attempt in {1..24}; do
-              if docker exec "$cid" python -c 'import json,sys,urllib.request as u; r=json.load(u.urlopen("http://127.0.0.1:8080/api/health",timeout=3)); assert r["ok"] and r["version"]==sys.argv[1]; print(r)' "$version"; then
-                ready=true
-                break
-              fi
-              sleep 3
-            done
-            if [[ "$ready" != true ]]; then docker logs "$cid"; exit 1; fi
-            docker rm -f "$cid"
-            docker image rm "$image"
-          done
+          bash .github/scripts/package-fnos.sh "$image" dist
           (cd dist && sha256sum *.gz *.zip *.yml > SHA256SUMS.txt)
           awk '/^## \[/{if (++n==2) exit} n==1' CHANGELOG.md > release-notes.md
           cat >> release-notes.md <<'EOF'

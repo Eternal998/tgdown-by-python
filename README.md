@@ -46,9 +46,9 @@ docker compose -f docker-compose.fnos.yml pull
 docker compose -f docker-compose.fnos.yml up -d --no-build
 ```
 
-**已有部署**请先停止下载并备份配置，保留原项目的端口、代理、密码及 `/data` 和 `/downloads` 对应的宿主机路径。使用预构建镜像时，将原服务的 `image` 改为 `ghcr.io/eternal998/tgdown-by-python:0.20.0`，移除该服务的 `build` 配置，在原项目中拉取并重建。使用相对路径时请保持项目目录不变。使用源码构建的用户也可以在原仓库执行 `git pull --ff-only` 后运行 `docker compose up -d --build`。
+**已有部署**请先停止下载并备份配置，保留原项目的端口、代理、密码及 `/data` 和 `/downloads` 对应的宿主机路径。使用预构建镜像时，将原服务的 `image` 改为 `ghcr.io/eternal998/tgdown-by-python:0.20.1`，移除该服务的 `build` 配置，在原项目中拉取并重建。使用相对路径时请保持项目目录不变。使用源码构建的用户也可以在原仓库执行 `git pull --ff-only` 后运行 `docker compose up -d --build`。
 
-**离线部署**请从同一 Release 下载对应架构的镜像。Intel / AMD 64 位使用 `amd64`，64 位 ARM 使用 `arm64`。先执行 `docker load -i tgdown-fnos-linux-amd64-v0.20.0.tar.gz`（ARM 请换成对应文件名），跳过拉取步骤，再执行上面的启动命令。启动后打开 `http://你的NAS_IP:8080`，访问 `/api/health` 可核对版本。
+**离线部署**请从同一 Release 下载对应架构的镜像。Intel / AMD 64 位使用 `amd64`，64 位 ARM 使用 `arm64`。先执行 `docker load -i tgdown-fnos-linux-amd64-v0.20.1.tar.gz`（ARM 请换成对应文件名），跳过拉取步骤，再执行上面的启动命令。启动后打开 `http://你的NAS_IP:8080`，访问 `/api/health` 可核对版本。
 
 #### 从源码首次构建
 1. 在 NAS 上拉取代码（或下载源码压缩包解压到 NAS 目录）：
@@ -69,6 +69,6 @@ docker compose -f docker-compose.fnos.yml up -d --no-build
 - 本仓库遵循语义化版本（`vMAJOR.MINOR.PATCH`），每次发布同步更新 `app/version.txt`、`app/telegram_download_chat/_version.py`、`app/telegram_download_chat/__init__.py`、`CHANGELOG.md` 与 Git 标签 `vX.Y.Z`。
 - 推送 `vX.Y.Z` 标签后，GitHub Actions 会自动构建多架构镜像并发布对应 GitHub Release，可在 Docker Compose 中固定版本便于回滚：
   - 最新版：`ghcr.io/eternal998/tgdown-by-python:latest`
-  - 指定版本：`ghcr.io/eternal998/tgdown-by-python:0.20.0`
+  - 指定版本：`ghcr.io/eternal998/tgdown-by-python:0.20.1`
   - 次版本滚动：`ghcr.io/eternal998/tgdown-by-python:0.20`
 - 历史变更详见 [CHANGELOG.md](./CHANGELOG.md)。

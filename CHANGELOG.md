@@ -6,18 +6,24 @@
 - `PATCH`：缺陷修复与小优化
 
 每个 `vX.Y.Z` 标签推送后，GitHub Actions 会自动构建多架构 Docker 镜像（`linux/amd64`、`linux/arm64`）到 GHCR 并生成对应 Release：
-- 固定版本：`ghcr.io/eternal998/tgdown-by-python:0.20.0`
+- 固定版本：`ghcr.io/eternal998/tgdown-by-python:0.20.1`
 - 次版本滚动：`ghcr.io/eternal998/tgdown-by-python:0.20`
 - 最新稳定版：`ghcr.io/eternal998/tgdown-by-python:latest`
 
 ---
+
+## [0.20.1] - 2026-12-31（fnOS 与 Windows）
+
+- 飞牛 WebUI 和 Windows 免安装版均可在已有群目录中补下载。沿用原有话题和类型目录，跳过匹配文件，保留原文件与第三方导出。
+- 修复 0.20.0 从多架构镜像导出离线包失败的问题。每个架构分别导出、重新导入并在断网环境中检查 WebUI 版本。
+- 提供飞牛 Compose 模板、AMD64 和 ARM64 离线镜像、Windows 免安装包及校验文件。
 
 ## [0.20.0] - 2026-12-31（fnOS 与 Windows）
 
 - 飞牛 fnOS 的 Docker WebUI 新增「接续已有群目录」。选中挂载目录下的群组文件夹后，页面自动统计本地文件，按群记住路径，并汇总各话题跳过、新下载和失败的数量。
 - 接续时按话题和类型复用目录，常规群直接按类型保存。多个同编号目录、群根目录中的带编号文件也参与查重。消息记录写入 `tgdown_messages.*`，保留其他软件的导出和断点。
 - Linux 接续下载在保存时检查文件冲突，避免覆盖其他下载器同时写入的文件。Windows 与 Linux 上的联系人、位置等导出文件也加入了并发写入保护。
-- 提供飞牛 Compose 模板、AMD64 和 ARM64 离线镜像以及 Windows 免安装包。保留原有源码构建方式和数据挂载位置。
+- 保留原有源码构建方式和数据挂载位置。此版本的镜像已推送，离线包请使用 0.20.1。
 
 ## [0.19.1] - 2026-12-31（Windows 桌面版）
 

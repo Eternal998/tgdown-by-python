@@ -1,7 +1,7 @@
 # 飞牛 fnOS。已有部署请保留原来的端口、环境变量和两个挂载路径。
 services:
   tgdown-webui:
-    image: ghcr.io/eternal998/tgdown-by-python:0.20.0
+    image: ghcr.io/eternal998/tgdown-by-python:0.20.1
     container_name: tgdown-webui
     restart: unless-stopped
     ports:
