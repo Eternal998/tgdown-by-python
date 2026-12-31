@@ -220,6 +220,47 @@
 
     .grow { flex: 1 1 200px; min-inline-size: 0; }
 
+    .save-mode {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      inline-size: min(100%, 24rem);
+      padding: 3px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--surface-2);
+    }
+    .save-mode label { position: relative; cursor: pointer; }
+    .save-mode input { position: absolute; opacity: 0; }
+    .save-mode span {
+      display: grid;
+      place-items: center;
+      min-block-size: 40px;
+      padding: 0.3rem;
+      font-size: 0.9rem;
+      font-weight: 600;
+      border-radius: 7px;
+      color: var(--muted);
+    }
+    .save-mode input:checked + span { color: white; background: #0369a1; }
+    .save-mode input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: 2px; }
+    #folder-picker-list .dialog-item > :first-child { overflow-wrap: anywhere; }
+    #folder-picker-list button { flex-shrink: 0; }
+    #regular-save-options .check-item { display: flex; font-weight: 400; }
+    #regular-save-options input { flex-shrink: 0; }
+    #media-summary { font-variant-numeric: tabular-nums; }
+    @media (max-width: 600px) {
+      .app-shell { padding: 0.6rem; }
+      .card { padding: 0.8rem; }
+      .save-mode { inline-size: 100%; }
+      #folder-controls .grow { flex-basis: 100%; }
+      #folder-controls button { flex: 1 1 auto; padding-inline: 0.45rem; }
+      .card .progress-grid { grid-template-columns: 1fr auto; gap: 0.25rem 0.5rem; }
+      .progress-grid progress { grid-column: 1 / -1; }
+      .progress-grid .mono-num { grid-column: 2; }
+      #bytes-label { grid-row: 1; }
+      #count-label { grid-row: 3; }
+    }
+
     input[type="text"],
     input[type="password"],
     input[type="search"],
@@ -538,9 +579,14 @@
             <input type="text" id="downloads-dir-readonly" readonly>
           </div>
 
+          <div class="save-mode" role="radiogroup" aria-label="下载模式">
+            <label><input type="radio" id="mode-standard" name="save-mode" checked><span>常规下载</span></label>
+            <label><input type="radio" id="mode-existing" name="save-mode"><span>接续已有群目录</span></label>
+          </div>
           <div class="field">
-            <label for="skip-dir-input">参考已有目录（检测其他软件已下载的文件，匹配后自动跳过，原文件不动）</label>
-            <div class="row">
+            <label for="skip-dir-input" id="skip-dir-label">参考已有目录（可选）</label>
+            <p class="hint" id="existing-hint" hidden>请选择群组这一层。自动按话题和文件类型补下载，普通群按类型保存。保留原文件，消息另存为 tgdown_messages.*。</p>
+            <div class="row" id="folder-controls">
               <div class="grow">
                 <input type="text" id="skip-dir-input" readonly placeholder="未选择（仅检查本软件默认目录）">
               </div>
@@ -548,15 +594,17 @@
               <button type="button" id="scan-skip-dir-btn">🔍 检测文件</button>
               <button type="button" id="clear-skip-dir-btn">✕ 清除</button>
             </div>
-            <label class="check-item" style="margin-block-start:0.25rem;">
-              <input type="checkbox" id="chk-save-to-skip-dir" checked>
-              同时将新下载文件保存到该群目录（不再另建重复群文件夹；选下载根目录时自动忽略）
-            </label>
-            <label class="check-item" style="margin-block-start:0.15rem;">
-              <input type="checkbox" id="chk-no-attachments-dir" checked>
-              无 attachments/ 子目录，直接按「群组名 / [话题名] / 文件类型」保存（话题群请在筛选里选「按话题拆分」）
-            </label>
-            <div class="status-line" id="skip-dir-status" hidden></div>
+            <div id="regular-save-options">
+              <label class="check-item">
+                <input type="checkbox" id="chk-save-to-skip-dir" checked>
+                新文件也存入参考目录（选择下载根目录时忽略）
+              </label>
+              <label class="check-item">
+                <input type="checkbox" id="chk-no-attachments-dir" checked>
+                按类型直接保存，省去 attachments/ 子目录
+              </label>
+            </div>
+            <div class="status-line" id="skip-dir-status" role="status" hidden></div>
           </div>
         </section>
 
@@ -648,6 +696,7 @@
                   <option value="year">按年拆分</option>
                   <option value="topics">按话题拆分 (仅论坛话题群)</option>
                 </select>
+                <p id="split-hint" class="hint" hidden>接续模式自动沿用话题目录。切回常规下载可修改。</p>
               </div>
               <div class="field">
                 <label for="filter-subchat">子话题 (Subchat ID / URL)</label>
@@ -675,6 +724,7 @@
             <progress id="count-progress" value="0" max="100"></progress>
             <span class="mono-num" id="count-label">待机</span>
           </div>
+          <div id="media-summary" class="status-line" role="status" hidden></div>
         </section>
 
         <!-- Bottom 3 Tabs -->
@@ -953,6 +1003,15 @@
         formSaveTimer: null,
         skipDir: "",
         chatSkipDirs: {},
+        chatGroupDirs: {},
+        existingMode: false,
+        normalOptions: null,
+        mediaCategories: new Set(),
+        scanId: 0,
+        scanning: false,
+        scanFailed: false,
+        checkId: 0,
+        browseId: 0,
         browseCurrent: ".",
         browseParent: null,
       };
@@ -1069,45 +1128,113 @@
         }
       }
 
-      function renderSkipDirDisplay() {
-        const inp = $("skip-dir-input");
-        const rel = state.skipDir || "";
-        inp.value = rel === "." ? "/ (下载根目录)" : rel;
+      function folderBindings() {
+        return state.existingMode ? state.chatGroupDirs : state.chatSkipDirs;
       }
 
-      async function scanSkipDir(pathToScan = "") {
-        const target = String(pathToScan || state.skipDir || "").trim();
-        const stEl = $("skip-dir-status");
-        if (!target) {
-          showLine(stEl, "请先点击「选择文件夹/文件」指定要检测的已有目录", "warn");
-          return;
+      function canSelectFolder(path) {
+        if (!state.existingMode) return true;
+        const name = String(path || "").split("/").pop().toLowerCase();
+        return Boolean(name && name !== "." && !state.mediaCategories.has(name));
+      }
+
+      function updateFolderControls() {
+        const existing = state.existingMode;
+        const chat = resolveChatTarget();
+        $("skip-dir-input").value = state.skipDir === "." ? "/ (下载根目录)" : state.skipDir;
+        $("skip-dir-input").placeholder = !existing ? "不指定参考目录" : chat ? "请选择已有群目录" : "请先选择频道或群组";
+        $("pick-skip-dir-btn").disabled = existing && !chat;
+        $("scan-skip-dir-btn").disabled = !state.skipDir || state.scanning;
+        $("clear-skip-dir-btn").disabled = !state.skipDir && !state.scanning && !state.scanFailed;
+        $("start-btn").disabled = state.running || state.scanning || state.scanFailed || (existing && (!chat || !state.skipDir));
+      }
+
+      function bindFolder() {
+        // Invalidate in-flight scans even when two chats use the same folder.
+        state.scanId++;
+        state.scanning = false;
+        state.scanFailed = false;
+        const chat = resolveChatTarget();
+        const saved = chat && folderBindings()[chat];
+        state.skipDir = typeof saved === "string" && canSelectFolder(saved) ? saved : "";
+        $("skip-dir-status").hidden = true;
+        updateFolderControls();
+        if (state.skipDir && state.existingMode) scanSkipDir(state.skipDir);
+        else if (state.skipDir) showLine($("skip-dir-status"), "已恢复该聊天的参考目录，可点「检测文件」查看数量。");
+      }
+
+      function applySaveMode(existing) {
+        if (existing && !state.existingMode) {
+          state.normalOptions = {
+            media: $("chk-media").checked,
+            overwrite: $("chk-overwrite").checked,
+            split: $("filter-split").value,
+            save_to_skip_dir: $("chk-save-to-skip-dir").checked,
+            no_attachments_dir: $("chk-no-attachments-dir").checked,
+          };
         }
-        showLine(stEl, "⏳ 正在递归扫描参考目录文件，请稍候…");
+        state.existingMode = existing;
+        $("mode-existing").checked = existing;
+        $("mode-standard").checked = !existing;
+        $("existing-hint").hidden = $("split-hint").hidden = !existing;
+        $("regular-save-options").hidden = existing;
+        $("skip-dir-label").textContent = existing ? "已有群目录" : "参考已有目录（可选）";
+        $("pick-skip-dir-btn").textContent = existing ? "选择群目录" : "选择文件夹/文件";
+        $("start-btn").textContent = existing ? "▶ 开始补下载" : "▶ 开始下载";
+        for (const id of ["chk-media", "chk-overwrite", "filter-split", "chk-save-to-skip-dir", "chk-no-attachments-dir"]) {
+          $(id).disabled = existing;
+        }
+        const normal = state.normalOptions;
+        if (normal) {
+          $("chk-media").checked = existing || normal.media;
+          $("chk-overwrite").checked = !existing && normal.overwrite;
+          $("filter-split").value = existing ? "topics" : normal.split;
+          $("chk-save-to-skip-dir").checked = existing || normal.save_to_skip_dir;
+          $("chk-no-attachments-dir").checked = existing || normal.no_attachments_dir;
+        }
+        if (!existing) state.normalOptions = null;
+        bindFolder();
+      }
+
+      async function scanSkipDir(target) {
+        if (!target || !canSelectFolder(target)) return;
+        const id = ++state.scanId;
+        const chat = resolveChatTarget();
+        const stEl = $("skip-dir-status");
+        state.scanning = true;
+        state.scanFailed = false;
+        updateFolderControls();
+        showLine(stEl, "正在检测「" + target + "」中的已有文件…");
         try {
           const res = await api("/api/skip-dir/scan", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: target }),
+            body: JSON.stringify({ path: target, existing_mode: state.existingMode }),
           });
-          state.skipDir = res.rel_path || ".";
-          const chatKey = resolveChatTarget();
-          if (chatKey) state.chatSkipDirs[chatKey] = state.skipDir;
-          renderSkipDirDisplay();
-          const label = state.skipDir === "." ? "下载根目录" : state.skipDir;
+          if (id !== state.scanId || chat !== resolveChatTarget()) return;
+          const folder = res.rel_path || ".";
+          if (!canSelectFolder(folder)) throw new Error("请选择群组所在的文件夹");
+          const changed = state.skipDir !== folder;
+          state.skipDir = folder;
+          if (chat) folderBindings()[chat] = folder;
           const parts = [];
           if (res.videos) parts.push(`视频 ${res.videos}`);
           if (res.images) parts.push(`图片 ${res.images}`);
           if (res.audios) parts.push(`音频 ${res.audios}`);
-          if (res.others) parts.push(`文档/其他 ${res.others}`);
-          const detail = parts.length ? `（${parts.join(" / ")}）` : "";
-          showLine(
-            stEl,
-            `✅ 已检测 ${label}：共 ${Number(res.total_files || 0).toLocaleString()} 个有效文件，${fmtBytes(res.total_bytes || 0)}${detail}；开始下载时会自动跳过匹配文件`,
-            res.total_files > 0 ? "ok" : "warn"
-          );
-          scheduleFormSave();
+          if (res.others) parts.push(`文档及其他 ${res.others}`);
+          const total = Number(res.total_files || 0).toLocaleString();
+          showLine(stEl, [`已有 ${total} 个文件，${fmtBytes(res.total_bytes)}`, ...parts].join("  ·  "), "ok");
+          if (changed) scheduleFormSave();
         } catch (err) {
-          showLine(stEl, `检测失败: ${err.message}`, "err");
+          if (id !== state.scanId) return;
+          // A temporarily offline mount must not erase the previous binding.
+          state.scanFailed = true;
+          showLine(stEl, "检测失败，" + err.message + " 请重新检测、选择或清除目录。", "err");
+        } finally {
+          if (id === state.scanId) {
+            state.scanning = false;
+            updateFolderControls();
+          }
         }
       }
 
@@ -1124,16 +1251,7 @@
           state.boundChatName = "";
           $("chat-display-input").value = tid;
         }
-        const savedSkip = tid && state.chatSkipDirs[tid] ? state.chatSkipDirs[tid] : "";
-        if (savedSkip !== state.skipDir) {
-          state.skipDir = savedSkip;
-          renderSkipDirDisplay();
-          if (savedSkip) {
-            showLine($("skip-dir-status"), `已加载该聊天记忆的参考目录：${savedSkip === "." ? "下载根目录" : savedSkip}（点「检测文件」查看数量）`);
-          } else {
-            $("skip-dir-status").hidden = true;
-          }
-        }
+        bindFolder();
         updateSelectedInfo();
         scheduleCompletionCheck();
       }
@@ -1143,6 +1261,9 @@
         return {
           chat: resolveChatTarget(),
           chat_names: { ...state.idToName },
+          existing_mode: state.existingMode,
+          normal_options: state.normalOptions,
+          chat_group_dirs: { ...state.chatGroupDirs },
           skip_dir: state.skipDir || "",
           chat_skip_dirs: { ...state.chatSkipDirs },
           save_to_skip_dir: $("chk-save-to-skip-dir").checked,
@@ -1178,13 +1299,18 @@
       }
 
       function scheduleCompletionCheck() {
+        state.checkId++;
         clearTimeout(state.compTimer);
         state.compTimer = setTimeout(() => runCompletionCheck(false), 220);
       }
 
       async function runCompletionCheck(showLoading = false) {
+        const check = ++state.checkId;
         const target = resolveChatTarget();
         const el = $("completion-status");
+        el.title = "";
+        if (!target) return showLine(el, "选择频道或群组后可核验完成度");
+        if (state.existingMode && !state.skipDir) return showLine(el, "选择已有群目录后可核验完成度");
         if (showLoading) showLine(el, "⏳ 正在核验本地文件与已勾选项…");
         try {
           const res = await api("/api/completion", {
@@ -1193,9 +1319,12 @@
             body: JSON.stringify({
               chat: target,
               chat_name: state.boundChatName || lookupName(target),
+              existing_mode: state.existingMode,
               skip_dir: state.skipDir || "",
               save_to_skip_dir: $("chk-save-to-skip-dir").checked,
+              no_attachments_dir: $("chk-no-attachments-dir").checked,
               options: {
+                no_attachments_dir: $("chk-no-attachments-dir").checked,
                 media: $("chk-media").checked,
                 comments: $("chk-comments").checked,
                 comments_limit: $("sel-comments-limit").value ? Number($("sel-comments-limit").value) : null,
@@ -1211,17 +1340,25 @@
               },
             }),
           });
+          if (check !== state.checkId) return;
           const cls = res.state === "complete" ? "ok" : (res.state === "incomplete" ? "warn" : "");
           showLine(el, res.headline || "状态未知", cls);
           el.title = res.chat_dir ? `本地目录: ${res.chat_dir}` : "";
         } catch (err) {
-          showLine(el, `核验失败: ${err.message}`, "err");
+          if (check === state.checkId) showLine(el, "核验失败，" + err.message, "err");
         }
       }
 
       function renderRuntime(rt) {
         state.running = Boolean(rt.running);
-        $("start-btn").disabled = state.running;
+        updateFolderControls();
+        const summary = rt.media_summary || {};
+        const counts = [summary.cached_files, summary.downloaded_files, summary.failed_files].map(n => Number(n || 0));
+        const summaryEl = $("media-summary");
+        if (counts.some(Boolean)) {
+          const [cached, downloaded, failed] = counts.map(n => n.toLocaleString());
+          showLine(summaryEl, `本次任务　已跳过 ${cached}　已下载 ${downloaded}　失败 ${failed}`, counts[2] ? "warn" : "ok");
+        } else summaryEl.hidden = true;
         $("stop-btn").disabled = !state.running || Boolean(rt.stopping);
         $("runtime-status-text").textContent = rt.status_text || "待机中";
 
@@ -1336,7 +1473,8 @@
           openWebAuthModal();
           return;
         }
-        $("version-badge").textContent = `v${data.version || "0.17.0"}`;
+        $("version-badge").textContent = data.version ? "v" + data.version : "WebUI";
+        state.mediaCategories = new Set(data.media_category_names || []);
         $("aes-badge").textContent = `加速: ${data.aes_backend || "pyaes"}`;
         $("downloads-dir-readonly").value = data.downloads_dir || "/downloads";
 
@@ -1362,38 +1500,33 @@
         }
         populateHistory(data.chats_map || {});
 
-        $("chk-media").checked = f.media !== undefined ? Boolean(f.media) : true;
+        const existing = f.existing_mode === true;
+        const regular = existing ? (f.normal_options || {}) : f;
+        $("chk-media").checked = regular.media !== false;
         $("chk-comments").checked = Boolean(f.comments);
         $("sel-comments-limit").value = f.comments_limit || "";
         $("sel-comments-limit").disabled = !$("chk-comments").checked;
         $("chk-html").checked = Boolean(f.html);
         $("chk-pdf").checked = Boolean(f.pdf);
-        $("chk-overwrite").checked = Boolean(f.overwrite);
+        $("chk-overwrite").checked = Boolean(regular.overwrite);
         $("filter-limit").value = Number(f.limit || 0);
         $("filter-last-days").value = Number(f.last_days || 0);
         $("filter-min-date").value = f.until || "";
         $("filter-max-date").value = f.from_date || "";
         $("filter-sort").value = f.sort || "asc";
-        $("filter-split").value = f.split || "";
+        $("filter-split").value = regular.split || "";
         $("filter-subchat").value = f.subchat || "";
         $("filter-user").value = f.user || "";
         $("filters-details").open = Boolean(f.filter_expanded);
 
-        if (f.chat_skip_dirs && typeof f.chat_skip_dirs === "object") {
-          state.chatSkipDirs = { ...f.chat_skip_dirs };
-        }
-        if (f.chat && f.skip_dir && !state.chatSkipDirs[f.chat]) {
-          state.chatSkipDirs[f.chat] = f.skip_dir;
-        }
-        state.skipDir = f.skip_dir || "";
-        $("chk-save-to-skip-dir").checked = f.save_to_skip_dir !== undefined ? Boolean(f.save_to_skip_dir) : true;
-        $("chk-no-attachments-dir").checked = f.no_attachments_dir !== undefined ? Boolean(f.no_attachments_dir) : true;
-        renderSkipDirDisplay();
-        if (state.skipDir) {
-          showLine($("skip-dir-status"), `已记住参考目录：${state.skipDir === "." ? "下载根目录" : state.skipDir}（点击「检测文件」可查看实时文件数）`);
-        }
-
+        state.chatSkipDirs = { ...f.chat_skip_dirs };
+        state.chatGroupDirs = { ...f.chat_group_dirs };
+        const dirs = existing ? state.chatGroupDirs : state.chatSkipDirs;
+        if (f.chat && f.skip_dir && !dirs[f.chat]) dirs[f.chat] = f.skip_dir;
+        $("chk-save-to-skip-dir").checked = regular.save_to_skip_dir !== false;
+        $("chk-no-attachments-dir").checked = regular.no_attachments_dir !== false;
         setSelectedChat(f.chat || "");
+        applySaveMode(existing);
         renderAuthBadge(data.auth);
         renderRuntime(data.runtime || {});
 
@@ -1472,23 +1605,30 @@
       setupLightDismiss(folderModal);
 
       async function loadFolderView(relPath = ".") {
+        const browse = ++state.browseId;
         const list = $("folder-picker-list");
+        $("folder-confirm-btn").disabled = true;
+        $("folder-up-btn").disabled = true;
         list.textContent = "正在读取目录…";
         try {
           const qs = encodeURIComponent(relPath || ".");
           const data = await api(`/api/folders?path=${qs}`);
+          if (browse !== state.browseId) return;
           state.browseCurrent = data.current || ".";
           state.browseParent = data.parent;
           $("folder-cur-path").textContent = state.browseCurrent === "." ? `${data.root} (根目录)` : `${data.root}/${state.browseCurrent}`;
           $("folder-up-btn").disabled = data.parent === null || data.parent === undefined;
-          $("folder-picker-hint").textContent = `当前层含 ${(data.dirs || []).length} 个子文件夹、${data.total_files_in_dir || 0} 个直属文件（确认后会递归检测该目录全部子文件）`;
+          $("folder-confirm-btn").disabled = !canSelectFolder(state.browseCurrent);
+          $("folder-picker-hint").textContent = state.existingMode
+            ? "例如「摄影群 / 街拍 / videos」，请选择「摄影群」。"
+            : `当前有 ${(data.dirs || []).length} 个子文件夹、${data.total_files_in_dir || 0} 个文件。点击文件可选用所在目录。`;
 
           list.textContent = "";
-          if (!(data.dirs || []).length && !(data.files || []).length) {
+          if (!(data.dirs || []).length && (state.existingMode || !(data.files || []).length)) {
             const empty = document.createElement("div");
             empty.style.padding = "1rem";
             empty.style.color = "var(--muted)";
-            empty.textContent = "此文件夹为空";
+            empty.textContent = state.existingMode ? "没有子文件夹" : "此文件夹为空";
             list.appendChild(empty);
             return;
           }
@@ -1504,7 +1644,8 @@
             left.appendChild(t);
             const btn = document.createElement("button");
             btn.type = "button";
-            btn.textContent = "选用";
+            btn.disabled = !canSelectFolder(d.rel_path);
+            btn.textContent = btn.disabled ? "类型目录" : "选用";
             btn.addEventListener("click", (ev) => {
               ev.stopPropagation();
               folderModal.close();
@@ -1513,11 +1654,13 @@
             const enter = () => loadFolderView(d.rel_path);
             row.addEventListener("click", enter);
             row.addEventListener("keydown", (ev) => {
+              if (ev.target !== row) return;
               if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); enter(); }
             });
             row.append(left, btn);
             list.appendChild(row);
           }
+          if (state.existingMode) return;
           for (const f of data.files || []) {
             const row = document.createElement("div");
             row.className = "dialog-item";
@@ -1546,6 +1689,10 @@
             list.appendChild(row);
           }
         } catch (err) {
+          if (browse !== state.browseId) return;
+          state.browseParent = ".";
+          $("folder-up-btn").disabled = relPath === ".";
+          $("folder-picker-hint").textContent = "请检查下载目录挂载，或返回上级目录重新选择。";
           list.textContent = "";
           const errDiv = document.createElement("div");
           errDiv.style.padding = "1rem";
@@ -1556,6 +1703,9 @@
       }
 
       $("pick-skip-dir-btn").addEventListener("click", () => {
+        $("folder-picker-title").textContent = state.existingMode ? "选择已有群目录" : "选择参考目录";
+        $("folder-confirm-btn").textContent = state.existingMode ? "选用当前群目录" : "选用并检测当前文件夹";
+        $("folder-picker-hint").textContent = "";
         folderModal.showModal();
         loadFolderView(state.skipDir || ".");
       });
@@ -1573,11 +1723,9 @@
       });
       $("scan-skip-dir-btn").addEventListener("click", () => scanSkipDir(state.skipDir));
       $("clear-skip-dir-btn").addEventListener("click", () => {
-        state.skipDir = "";
         const chatKey = resolveChatTarget();
-        if (chatKey) delete state.chatSkipDirs[chatKey];
-        renderSkipDirDisplay();
-        $("skip-dir-status").hidden = true;
+        if (chatKey) delete folderBindings()[chatKey];
+        bindFolder();
         scheduleFormSave();
       });
 
@@ -1677,6 +1825,12 @@
       $("dialogs-search").addEventListener("input", (e) => renderDialogsList(e.target.value));
 
       /* ---- Form Events ---- */
+      for (const id of ["mode-standard", "mode-existing"]) {
+        $(id).addEventListener("change", () => {
+          applySaveMode($("mode-existing").checked);
+          scheduleFormSave();
+        });
+      }
       $("chat-display-input").addEventListener("input", () => {
         const t = $("chat-display-input").value.trim();
         if (!t) {
@@ -1691,6 +1845,8 @@
             state.boundChatName = "";
           }
         }
+        $("history-select").value = "";
+        bindFolder();
         updateSelectedInfo();
         scheduleFormSave();
       });
@@ -1748,6 +1904,7 @@
 
       $("start-btn").addEventListener("click", async () => {
         const form = collectForm();
+        if (state.scanning || state.scanFailed || (form.existing_mode && !form.skip_dir)) return;
         if (!form.chat) {
           alert("请先选择或输入要下载的频道/群组！");
           return;
@@ -1904,7 +2061,11 @@
               downloads_dir: $("custom-dl-dir-input").value.trim(),
             }),
           });
-          $("downloads-dir-readonly").value = res.downloads_dir;
+          if ($("downloads-dir-readonly").value !== res.downloads_dir) {
+            $("downloads-dir-readonly").value = res.downloads_dir;
+            bindFolder();
+            scheduleCompletionCheck();
+          }
           $("api-hash-input").value = "";
           showLine($("api-status-msg"), "✅ API 与目录配置已保存！", "ok");
           const auth = await api("/api/auth/status");

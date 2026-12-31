@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import time
@@ -28,7 +29,7 @@ from telegram_download_chat.core.auth_utils import (
 )
 from telegram_download_chat.core.completion import inspect_chat_completion
 from telegram_download_chat.core.crypto_accel import active_aes_backend, enable_native_aes
-from telegram_download_chat.core.media import scan_folder_summary
+from telegram_download_chat.core.media import MEDIA_CATEGORY_ALIASES, scan_folder_summary
 from telegram_download_chat.core.progress import PROGRESS_ENV_VAR, parse_progress_line
 from telegram_download_chat.core.qr_login import QrLoginError, qr_code_matrix, qr_login
 from telegram_download_chat.paths import (
@@ -45,6 +46,8 @@ log = logging.getLogger(__name__)
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _COOKIE_NAME = "tdc_web_auth"
+_CATEGORY_NAMES = {name for names in MEDIA_CATEGORY_ALIASES.values() for name in names}
+_SUMMARY_KEYS = ("cached_files", "downloaded_files", "failed_files")
 
 
 def _matrix_to_svg(matrix: List[List[bool]]) -> str:
@@ -99,10 +102,86 @@ def _session_path() -> Path:
     return get_app_dir() / "session.session"
 
 
+def _safe_dir_under_downloads(raw: str, *, group: bool = False) -> Path:
+    """Resolve the picker selection inside the configured NAS download mount."""
+    root = get_downloads_dir().resolve()
+    raw = raw.strip()
+    if raw in ("", ".", "/"):
+        if group:
+            raise ValueError("请选择下载根目录下的群组文件夹。")
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+    candidate = (root / raw).resolve()
+    if not candidate.is_relative_to(root):
+        raise FileNotFoundError("路径超出下载目录范围，无权访问")
+    if candidate.is_file():
+        if group:
+            raise ValueError("接续下载需要选择群组文件夹，不能选择文件。")
+        candidate = candidate.parent  # Legacy reference-file picker.
+    if not candidate.is_dir():
+        raise FileNotFoundError("文件夹不存在")
+    if group and candidate == root:
+        raise ValueError("请选择下载根目录下的群组文件夹。")
+    if group and candidate.name.casefold() in _CATEGORY_NAMES:
+        raise ValueError("选中了文件类型目录，请向上选择对应的群组文件夹。")
+    return candidate
+
+
+def _download_form(form: Dict[str, Any]) -> Dict[str, Any]:
+    """Use exactly the same layout for the CLI and local completion checks."""
+    form = dict(form)
+    existing = bool(form.get("existing_mode"))
+    raw = str(form.get("skip_dir") or "").strip()
+    if not raw and not existing:
+        form["skip_dir"] = ""
+        return form
+    folder = _safe_dir_under_downloads(raw, group=existing)
+    form["skip_dir"] = str(folder)
+    if existing:
+        form.update(media=True, split="topics", no_attachments_dir=True, save_to_skip_dir=True)
+    if not form.get("save_to_skip_dir") or folder == get_downloads_dir().resolve():
+        return form
+
+    # Old forms can request the same in-place layout without existing_mode.
+    # Keep their chosen filters, but never replace a third-party messages.*.
+    direct = bool(form.get("no_attachments_dir"))
+    if direct:
+        chat = str(form.get("chat") or "").strip().lower()
+        if not chat or chat.startswith(("folder:", "--")) or "," in chat or chat.endswith(".json"):
+            raise ValueError("一个已有目录只能对应一个频道或群组。")
+        form["overwrite"] = False
+    elif str(form.get("output") or "").strip():
+        return form
+
+    stem = "tgdown_messages" if direct else "messages"
+    subchat = str(form.get("subchat") or "").strip()
+    if subchat:
+        # No user-provided URL component may become a filesystem path.
+        match = re.fullmatch(r"(?:https://t\.me/c/[0-9]+/)?([0-9]{1,12})/?", subchat)
+        if not match or int(match[1]) <= 0:
+            raise ValueError("子话题请填写正整数 ID 或 https://t.me/c/群编号/话题编号。")
+        form["subchat"] = str(int(match[1]))
+        stem += f"_subchat_{form['subchat']}"
+    form["output"] = str(folder / f"{stem}.json")
+    return form
+
+
+def _check_completion(body: Dict[str, Any]) -> Dict[str, Any]:
+    options = dict(body.get("options") or {})
+    fields = {k: v for k, v in body.items() if k != "options"}
+    form = _download_form({**options, **fields})
+    return inspect_chat_completion(
+        get_downloads_dir(), str(form.get("chat") or "").strip(), form,
+        chat_name=str(form.get("chat_name") or "").strip(),
+        output_file=str(form.get("output") or "").strip(),
+    )
+
+
 def _build_cmd_args(form: Dict[str, Any]) -> List[str]:
     chat = str(form.get("chat") or "").strip()
     if not chat:
         raise ValueError("请输入或选择目标频道 / 群组")
+    form = _download_form(form)
     args: List[str] = [chat]
 
     output_path = str(form.get("output") or "").strip()
@@ -156,24 +235,8 @@ def _build_cmd_args(form: Dict[str, Any]) -> List[str]:
         if cl not in (None, "", 0, "0"):
             args.extend(["--comments-limit", str(int(cl))])
 
-    skip_dir_raw = str(form.get("skip_dir") or "").strip()
-    if skip_dir_raw:
-        root = get_downloads_dir().resolve()
-        cand = Path(skip_dir_raw)
-        if not cand.is_absolute():
-            cand = (root / skip_dir_raw).resolve()
-        else:
-            cand = cand.resolve()
-        if not cand.is_relative_to(root):
-            raise ValueError("参考目录必须位于容器下载目录内")
-        if cand.is_file():
-            cand = cand.parent
-        if not cand.is_dir():
-            raise ValueError(f"参考目录不存在: {skip_dir_raw}")
-        args.extend(["--skip-dir", str(cand)])
-        if form.get("save_to_skip_dir") and not output_path and cand != root:
-            stem = f"messages_subchat_{subchat}" if subchat else "messages"
-            args.extend(["--output", str(cand / f"{stem}.json")])
+    if form.get("skip_dir"):
+        args.extend(["--skip-dir", form["skip_dir"]])
 
     return args
 
@@ -199,6 +262,7 @@ class WebController:
         self.progress_current = 0
         self.progress_total = 0
         self.status_text = "待机中"
+        self.media_summary = dict.fromkeys(_SUMMARY_KEYS, 0)
         self.active_files: Dict[str, Dict[str, Any]] = {}
         self.logs: deque[str] = deque(maxlen=1500)
         self.sse_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
@@ -259,6 +323,7 @@ class WebController:
             "progress_current": self.progress_current,
             "progress_total": self.progress_total,
             "status_text": self.status_text,
+            "media_summary": dict(self.media_summary),
             "active_files": list(self.active_files.values())[:24],
         }
 
@@ -509,7 +574,10 @@ class WebController:
             await self._pending_phone_auth.close()
             self._pending_phone_auth = None
 
-        cmd_args = _build_cmd_args(form)
+        cmd_args = await asyncio.to_thread(_build_cmd_args, form)
+        # A second request may have started while the NAS path was checked.
+        if self.running:
+            raise RuntimeError("已有下载任务正在运行中")
 
         # Save form settings immediately
         cfg = _read_config()
@@ -526,6 +594,7 @@ class WebController:
         self.progress_current = 0
         self.progress_total = 0
         self.status_text = "正在启动下载任务…"
+        self.media_summary = dict.fromkeys(_SUMMARY_KEYS, 0)
         self.active_files.clear()
         self.logs.clear()
 
@@ -586,6 +655,8 @@ class WebController:
             )
             self.broadcast("progress", self.runtime_snapshot())
         elif etype == "media_summary":
+            for key in _SUMMARY_KEYS:
+                self.media_summary[key] += int(event.get(key) or 0)
             self.speed_mbps = 0.0
             self.broadcast("state", self.runtime_snapshot())
 
@@ -776,6 +847,7 @@ def create_app(web_password: str = ""):
             {
                 "web_auth_required": False,
                 "version": __version__,
+                "media_category_names": sorted(_CATEGORY_NAMES),
                 "aes_backend": active_aes_backend(),
                 "data_dir": str(get_app_dir()),
                 "downloads_dir": str(get_downloads_dir()),
@@ -1170,27 +1242,10 @@ def create_app(web_password: str = ""):
 
     async def check_completion(request: web.Request) -> web.Response:
         body = await request.json()
-        target = str(body.get("chat") or "").strip()
-        chat_name = str(body.get("chat_name") or "").strip()
-        output_file = str(body.get("output") or "").strip()
-        skip_dir_raw = str(body.get("skip_dir") or "").strip()
-        if not output_file and body.get("save_to_skip_dir") and skip_dir_raw:
-            try:
-                cand = _safe_dir_under_downloads(skip_dir_raw)
-                if cand != get_downloads_dir().resolve():
-                    output_file = str(cand / "messages.json")
-            except FileNotFoundError:
-                pass
-        opts = body.get("options") or {}
-        base_dir = get_downloads_dir()
-        res = await asyncio.to_thread(
-            inspect_chat_completion,
-            base_dir,
-            target,
-            opts,
-            chat_name=chat_name,
-            output_file=output_file,
-        )
+        try:
+            res = await asyncio.to_thread(_check_completion, body)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         return web.json_response(res)
 
     async def download_start(request: web.Request) -> web.Response:
@@ -1209,23 +1264,6 @@ def create_app(web_password: str = ""):
         candidate = (root / rel_path).resolve()
         if not candidate.is_relative_to(root) or not candidate.is_file():
             raise FileNotFoundError("文件不存在或无权访问")
-        return candidate
-
-    def _safe_dir_under_downloads(rel_or_abs: str) -> Path:
-        root = get_downloads_dir().resolve()
-        raw = str(rel_or_abs or "").strip()
-        if not raw or raw in (".", "/"):
-            if not root.is_dir():
-                root.mkdir(parents=True, exist_ok=True)
-            return root
-        cand = Path(raw)
-        candidate = (cand if cand.is_absolute() else (root / raw)).resolve()
-        if not candidate.is_relative_to(root):
-            raise FileNotFoundError("路径超出下载目录范围，无权访问")
-        if candidate.is_file():
-            candidate = candidate.parent
-        if not candidate.is_dir():
-            raise FileNotFoundError("文件夹不存在")
         return candidate
 
     def _rel_display_path(target: Path) -> str:
@@ -1300,11 +1338,14 @@ def create_app(web_password: str = ""):
         raw_path = str(body.get("path") or "").strip()
         if not raw_path:
             return web.json_response({"error": "请先选择要检测的文件夹或文件"}, status=400)
+        group = bool(body.get("existing_mode"))
         try:
-            target = _safe_dir_under_downloads(raw_path)
+            target = await asyncio.to_thread(_safe_dir_under_downloads, raw_path, group=group)
         except FileNotFoundError as exc:
             return web.json_response({"error": str(exc)}, status=404)
-        summary = await asyncio.to_thread(scan_folder_summary, target)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        summary = await asyncio.to_thread(scan_folder_summary, target, max_depth=2 if group else 10)
         summary["rel_path"] = _rel_display_path(target)
         summary["abs_path"] = str(target)
         return web.json_response(summary)

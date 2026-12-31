@@ -21,11 +21,11 @@
 2. 首次使用可在「账号与设置」页配置代理（默认自动读取系统代理）、Telegram API 凭证并扫码或验证码登录。
 3. 账号会话默认保存在 `%APPDATA%\telegram-download-chat\`，不会存放在本软件目录内。
 
-#### 在其他软件的群组目录中补下载（Windows 0.19.1）
+### 在其他软件的群组目录中补下载（Windows 和 fnOS WebUI）
 
 1. 在「下载」页选择单个频道或群组，点「接续已有群目录」。
-2. 点「选择群目录…」或拖入群组文件夹。已有 `D:\下载\摄影群\街拍 (101)\videos` 时，选 `D:\下载\摄影群`。首次接续时请核对群组和目录是否对应，后续会按群记住路径。
-3. 查看本地文件数量和体积，在「范围、日期与高级筛选」里确认消息范围。点「开始补下载」后，程序会重新读取所选范围的消息，核对文件并跳过匹配项。下方显示跳过、新下载和失败的数量。
+2. 点「选择群目录」，选到群组这一层。Windows 也可以拖入文件夹。已有 `D:\下载\摄影群\街拍 (101)\videos` 时，选 `D:\下载\摄影群`。飞牛上将各群组的上级目录挂载到 `/downloads`，网页中选择其中的 `摄影群`。首次接续请核对群组和目录是否对应，后续会按群记住路径。
+3. 查看本地文件数量和体积，确认消息范围。点「开始补下载」后，程序会重新读取所选范围的消息，核对文件并跳过匹配项。下方显示跳过、新下载和失败的数量。
 
 话题群沿用「群组 / 话题 / 类型」，按话题 ID 或名称匹配。普通群使用「群组 / 类型」。已有的 `videos`、`视频`、`photos`、`图片` 等目录会继续使用。消息记录另存为 `tgdown_messages.*`，指定子话题时附带话题编号。
 
@@ -35,7 +35,22 @@
 
 查重依赖文件名、消息或媒体 ID 和可用的字节大小，不做内容哈希。完全改名且没有可识别编号的文件可能会重新下载。同名冲突会另存，其他软件的临时文件不会被拼接。切回「常规下载」可恢复原有的保存和拆分选项。
 
-### 方式二：NAS Docker Compose + WebUI 部署
+接续时拆分方式自动锁定为「按话题拆分」。普通群会自动合并保存。需要按年月拆分时，请切回「常规下载」。
+
+### 方式二：飞牛 fnOS / NAS 上使用 Docker WebUI
+
+在 [Releases](https://github.com/Eternal998/tgdown-by-python/releases) 下载 `docker-compose.fnos.yml`。可在飞牛 Docker 的 Compose 项目中导入，或在文件所在目录运行以下命令。先设置 `TDC_WEB_PASSWORD`，并将 `TDC_DATA_PATH` 和 `TDC_DOWNLOADS_PATH` 指向 NAS 上的配置目录和下载目录。默认端口为 `8080`，可用 `TDC_WEB_PORT` 调整宿主机端口。仅对可信网络开放。
+
+```bash
+docker compose -f docker-compose.fnos.yml pull
+docker compose -f docker-compose.fnos.yml up -d --no-build
+```
+
+**已有部署**请先停止下载并备份配置，保留原项目的端口、代理、密码及 `/data` 和 `/downloads` 对应的宿主机路径。使用预构建镜像时，将原服务的 `image` 改为 `ghcr.io/eternal998/tgdown-by-python:0.20.0`，移除该服务的 `build` 配置，在原项目中拉取并重建。使用相对路径时请保持项目目录不变。使用源码构建的用户也可以在原仓库执行 `git pull --ff-only` 后运行 `docker compose up -d --build`。
+
+**离线部署**请从同一 Release 下载对应架构的镜像。Intel / AMD 64 位使用 `amd64`，64 位 ARM 使用 `arm64`。先执行 `docker load -i tgdown-fnos-linux-amd64-v0.20.0.tar.gz`（ARM 请换成对应文件名），跳过拉取步骤，再执行上面的启动命令。启动后打开 `http://你的NAS_IP:8080`，访问 `/api/health` 可核对版本。
+
+#### 从源码首次构建
 1. 在 NAS 上拉取代码（或下载源码压缩包解压到 NAS 目录）：
    ```bash
    git clone https://github.com/Eternal998/tgdown-by-python.git
@@ -54,6 +69,6 @@
 - 本仓库遵循语义化版本（`vMAJOR.MINOR.PATCH`），每次发布同步更新 `app/version.txt`、`app/telegram_download_chat/_version.py`、`app/telegram_download_chat/__init__.py`、`CHANGELOG.md` 与 Git 标签 `vX.Y.Z`。
 - 推送 `vX.Y.Z` 标签后，GitHub Actions 会自动构建多架构镜像并发布对应 GitHub Release，可在 Docker Compose 中固定版本便于回滚：
   - 最新版：`ghcr.io/eternal998/tgdown-by-python:latest`
-  - 指定版本：`ghcr.io/eternal998/tgdown-by-python:0.18.0`
-  - 次版本滚动：`ghcr.io/eternal998/tgdown-by-python:0.18`
+  - 指定版本：`ghcr.io/eternal998/tgdown-by-python:0.20.0`
+  - 次版本滚动：`ghcr.io/eternal998/tgdown-by-python:0.20`
 - 历史变更详见 [CHANGELOG.md](./CHANGELOG.md)。

@@ -2,9 +2,12 @@
 
 import asyncio
 from collections import deque
+import errno
+from functools import lru_cache
 import json
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -648,6 +651,43 @@ def _shared_download_target(path: Path, media_id: Optional[int], size: Optional[
     raise FileExistsError(f"无法为文件找到空闲名称: {path}")
 
 
+class _PublishError(OSError):
+    """A transfer retry would discard the part on a local publish failure."""
+
+
+@lru_cache(maxsize=1)
+def _linux_renameat2():
+    """Look up the libc wrapper lazily so other platforms need no native API."""
+    if sys.platform != "linux":
+        return None
+    try:
+        import ctypes
+
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except (ImportError, AttributeError, OSError):
+        return None
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    return rename
+
+
+def _publish_posix(source: Path, target: Path) -> None:
+    """Atomically claim the final name without replacing another client's file."""
+    rename = _linux_renameat2()
+    if rename is not None:
+        import ctypes
+
+        # Linux AT_FDCWD and RENAME_NOREPLACE. No hard-link support needed.
+        if rename(-100, os.fsencode(source), -100, os.fsencode(target), 1) == 0:
+            return
+        error = ctypes.get_errno()
+        if error not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
+            raise OSError(error, os.strerror(error), target)
+    # link() is exclusive too. Never fall back to a replacing POSIX rename.
+    os.link(source, target)
+    source.unlink()
+
+
 class MediaMixin:
     """Mixin class for downloading media from Telegram messages."""
 
@@ -810,7 +850,7 @@ class MediaMixin:
         dl_start = time.monotonic()
         try:
             # Synthetic types: write directly without a network call
-            if self._serialize_synthetic_media(media, download_to):
+            if self._serialize_synthetic_media(media, download_to, exclusive=shared):
                 self._record_downloaded(download_to)
                 self._note_download_window(dl_start, time.monotonic())
                 return download_to
@@ -978,8 +1018,13 @@ class MediaMixin:
                     # published a file at this path while the transfer was running.
                     source.rename(download_to)
                     return
-                if os.path.lexists(download_to):
-                    raise FileExistsError(download_to)
+                try:
+                    _publish_posix(source, download_to)
+                except OSError as exc:
+                    raise _PublishError(
+                        f"无法安全保存 {download_to.name}，已保留断点 {source.name}：{exc}"
+                    ) from exc
+                return
             os.replace(source, download_to)
 
         def _cleanup_part_and_meta() -> None:
@@ -1152,7 +1197,7 @@ class MediaMixin:
                         await self._maybe_restore_threads()
                         return download_to
                     break
-                except FileExistsError:
+                except (FileExistsError, _PublishError):
                     raise
                 except Exception as e:
                     # Keep .part and .part.meta intact so retries / thread switches resume!
@@ -1203,7 +1248,7 @@ class MediaMixin:
                     active_obj, active_size, 1, ignore_threshold=True
                 ):
                     return download_to
-            except FileExistsError:
+            except (FileExistsError, _PublishError):
                 raise
             except Exception as e:
                 if _is_expired_ref_error(e) and not refetched:
@@ -2046,12 +2091,16 @@ class MediaMixin:
             return ".bin"
         return _MIME_TO_EXT.get(mime_type, ".bin")
 
-    def _serialize_synthetic_media(self, media: Any, target_path: Path) -> bool:
+    def _serialize_synthetic_media(self, media: Any, target_path: Path, *, exclusive: bool = False) -> bool:
         """Write vCard/JSON for non-binary media types directly to disk.
 
         Returns True if handled here (no Telethon download call needed).
         """
         target_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def write(content: str) -> None:
+            with target_path.open("x" if exclusive else "w", encoding="utf-8") as out:
+                out.write(content)
 
         if isinstance(media, MessageMediaContact):
             if media.vcard:
@@ -2063,7 +2112,7 @@ class MediaMixin:
                     f"TEL:{media.phone_number}\n"
                     "END:VCARD\n"
                 )
-            target_path.write_text(content, encoding="utf-8")
+            write(content)
             return True
 
         elif isinstance(media, (MessageMediaGeo, MessageMediaGeoLive)):
@@ -2074,7 +2123,7 @@ class MediaMixin:
             if isinstance(media, MessageMediaGeoLive):
                 data["heading"] = getattr(media, "heading", None)
                 data["period"] = media.period
-            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            write(json.dumps(data, ensure_ascii=False, indent=2))
             return True
 
         elif isinstance(media, MessageMediaVenue):
@@ -2088,7 +2137,7 @@ class MediaMixin:
                 "lat": geo.lat if isinstance(geo, GeoPoint) else None,
                 "long": geo.long if isinstance(geo, GeoPoint) else None,
             }
-            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            write(json.dumps(data, ensure_ascii=False, indent=2))
             return True
 
         elif isinstance(media, MessageMediaPoll):
@@ -2116,12 +2165,12 @@ class MediaMixin:
                 "closed": poll.closed,
                 "quiz": poll.quiz,
             }
-            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            write(json.dumps(data, ensure_ascii=False, indent=2))
             return True
 
         elif isinstance(media, MessageMediaDice):
             data = {"emoticon": media.emoticon, "value": media.value}
-            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            write(json.dumps(data, ensure_ascii=False, indent=2))
             return True
 
         elif isinstance(media, MessageMediaGame):
@@ -2132,7 +2181,7 @@ class MediaMixin:
                 "title": game.title,
                 "description": game.description,
             }
-            target_path.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+            write(json.dumps(data, ensure_ascii=False, indent=2))
             return True
 
         return False

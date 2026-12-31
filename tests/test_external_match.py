@@ -1,7 +1,11 @@
 """Offline coverage for resuming downloads inside another exporter's folder."""
 
+import ctypes
+import errno
 import json
 import logging
+import os
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -177,6 +181,76 @@ class ExistingMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.downloader._media_stats.failed_files, 1)
         self.assertEqual(final.read_bytes(), b"other")
         self.assertEqual((self.videos / "8_movie.mp4.part").read_bytes(), b"xxxxxxxx")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux renameat2")
+    def test_linux_publish_never_replaces_concurrent_file(self):
+        part = self.videos / "影片.mp4.part"
+        final = self.videos / "影片.mp4"
+        part.write_bytes(b"new")
+        final.write_bytes(b"other")
+        with self.assertRaises(FileExistsError):
+            media._publish_posix(part, final)
+        self.assertEqual(final.read_bytes(), b"other")
+        self.assertEqual(part.read_bytes(), b"new")
+        final.unlink()
+        media._publish_posix(part, final)
+        self.assertFalse(part.exists())
+        self.assertEqual(final.read_bytes(), b"new")
+
+    def test_hard_link_fallback_is_also_exclusive(self):
+        def unsupported(*args):
+            ctypes.set_errno(errno.EINVAL)
+            return -1
+
+        part = self.videos / "clip.mp4.part"
+        final = self.videos / "clip.mp4"
+        part.write_bytes(b"new")
+        final.write_bytes(b"other")
+        with patch.object(media, "_linux_renameat2", return_value=unsupported):
+            with self.assertRaises(FileExistsError):
+                media._publish_posix(part, final)
+            self.assertEqual(final.read_bytes(), b"other")
+            self.assertEqual(part.read_bytes(), b"new")
+            final.unlink()
+            media._publish_posix(part, final)
+            self.assertEqual(final.read_bytes(), b"new")
+            self.assertFalse(part.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX shared downloads")
+    async def test_unsupported_mount_preserves_part_and_metadata_without_redownload(self):
+        part = self.videos / "9_movie.mp4.part"
+        meta = part.with_name(part.name + ".meta")
+        with (
+            patch.object(media, "_linux_renameat2", return_value=None),
+            patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")),
+            self.assertLogs(level="WARNING") as warnings,
+        ):
+            results = await self.downloader.download_all_media([message(9, "movie.mp4")], self.topic)
+        self.assertFalse(results)
+        self.assertIn("已保留断点", "".join(warnings.output))
+        self.assertEqual(self.transfers, [(900, 0)])
+        self.assertEqual(part.read_bytes(), b"xxxxxxxx")
+        self.assertEqual(json.loads(meta.read_text(encoding="utf8"))["id"], 900)
+        self.assertFalse((self.videos / "9_movie.mp4").exists())
+        results = await self.downloader.download_all_media([message(9, "movie.mp4")], self.topic)
+        self.assertEqual(results, {"9": "视频/9_movie.mp4"})
+        self.assertEqual(self.transfers, [(900, 0)])
+        self.assertFalse(meta.exists())
+
+    async def test_synthetic_media_does_not_replace_another_clients_file(self):
+        original = self.downloader._serialize_synthetic_media
+        target = self.topic / "other" / "10_dice_1f3b2_3.json"
+
+        def simultaneous_writer(obj, path, **kwargs):
+            path.write_bytes(b"other")
+            return original(obj, path, **kwargs)
+
+        msg = SimpleNamespace(id=10, media=media.MessageMediaDice(value=3, emoticon="🎲"))
+        with patch.object(self.downloader, "_serialize_synthetic_media", simultaneous_writer), self.assertLogs(level="WARNING"):
+            results = await self.downloader.download_all_media([msg], self.topic)
+        self.assertFalse(results)
+        self.assertEqual(target.read_bytes(), b"other")
+        self.assertEqual(self.downloader._media_stats.failed_files, 1)
 
     async def test_windows_invalid_characters_match_sanitized_filename(self):
         (self.videos / "one_two.mp4").write_bytes(b"12345678")
