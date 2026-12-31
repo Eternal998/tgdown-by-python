@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
-import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
@@ -21,13 +19,17 @@ from telegram_download_chat.core.comments import (
     get_linked_discussion,
 )
 from telegram_download_chat.core.completion import (
+    _id_variants,
+    _read_status_manifest,
     inspect_chat_completion,
     save_download_status,
 )
+from telegram_download_chat.core.media import GroupMediaIndex
 from telegram_download_chat.core.stt import TranscriptCache, transcribe_messages
 from telegram_download_chat.core.topics import (
     GENERAL_KEY,
     GENERAL_TITLE,
+    TopicDirectories,
     fetch_forum_topics,
     group_messages_by_topic,
     slugify_topic,
@@ -663,64 +665,19 @@ def media_failure_warning(result: Dict[str, Any]) -> str:
 
 
 def _resolve_topic_dir_name(
-    parent_dir: Path, title: str, key: Any, *, preserve_name: bool
+    parent_dir: Path,
+    title: str,
+    key: Any,
+    *,
+    preserve_name: bool,
+    directories: Optional[TopicDirectories] = None,
 ) -> str:
-    """Resolve a topic subfolder name, reusing an existing folder when possible.
-
-    When ``preserve_name`` is True (``--no-attachments-dir``), reuses existing
-    folders matching exact title, ``(<topic_id>)`` suffix (e.g. ``阿华田_优优 (53251)``),
-    or case-insensitive title/slug. New topic folders follow ``<title> (<topic_id>)``
-    automatically when existing siblings already use that convention.
-    """
-    if key == GENERAL_KEY:
-        slug = GENERAL_KEY
-        cleaned = GENERAL_TITLE
-        id_suffix_re = None
-    else:
-        topic_id_str = str(int(key))
-        slug = slugify_topic(title, int(key))
-        cleaned = re.sub(r'[\\/:*?"<>|]', "_", (title or "").strip()).strip(". ")
-        cleaned = cleaned[:100].rstrip(". ") or slug
-        id_suffix_re = re.compile(rf"\({re.escape(topic_id_str)}\)$")
-
+    """Use the existing library layout only when direct saving is enabled."""
     if not preserve_name:
-        return slug
-
-    has_paren_id_style = False
-    if parent_dir.is_dir():
-        targets = {cleaned.lower(), slug.lower()}
-        if key == GENERAL_KEY:
-            targets.add("general")
-        id_match: Optional[str] = None
-        exact_match: Optional[str] = None
-        ci_match: Optional[str] = None
-        paren_id_re = re.compile(r"\(\d+\)$")
-        try:
-            with os.scandir(parent_dir) as entries:
-                for entry in entries:
-                    if not entry.is_dir(follow_symlinks=False):
-                        continue
-                    name = entry.name
-                    if paren_id_re.search(name.strip()):
-                        has_paren_id_style = True
-                    if id_suffix_re is not None and id_suffix_re.search(name.strip()):
-                        id_match = name
-                    if name == cleaned:
-                        exact_match = name
-                    if ci_match is None and name.lower() in targets:
-                        ci_match = name
-        except OSError:
-            pass
-        if id_match is not None:
-            return id_match
-        if exact_match is not None:
-            return exact_match
-        if ci_match is not None:
-            return ci_match
-
-    if key != GENERAL_KEY and has_paren_id_style:
-        return f"{cleaned} ({int(key)})"
-    return cleaned
+        return GENERAL_KEY if key == GENERAL_KEY else slugify_topic(title, int(key))
+    topic_id = 1 if key == GENERAL_KEY else int(key)
+    directories = directories or TopicDirectories(parent_dir, {topic_id: title})
+    return directories.resolve(title, topic_id)
 
 
 async def process_chat_download(
@@ -745,10 +702,35 @@ async def process_chat_download(
         if str(p).strip()
     ]
     downloader._external_media_index = None
-    downloader._no_attachments_dir = bool(getattr(args, "no_attachments_dir", False))
+    downloader._topic_media_aliases = {}
+    downloader._group_media_index = None
+    direct = bool(getattr(args, "no_attachments_dir", False))
+    downloader._no_attachments_dir = direct
+    in_place = False
 
     if args.output:
-        output_path_user = Path(args.output).resolve()
+        output_path_user = Path(args.output).expanduser()
+        in_place = direct and any(
+            root.resolve() == output_path_user.parent.resolve()
+            for root in downloader._skip_existing_dirs
+        )
+        if in_place:
+            # Check the actual resolved chat before touching any existing
+            # history, partial downloads or media in the selected library.
+            if output_path_user.is_symlink():
+                error = "接续目录中的导出文件是符号链接，请先核对目录。"
+                downloader.logger.error(error)
+                return {"chat_id": chat_identifier, "error": error}
+            manifest = _read_status_manifest(output_path_user.parent) or {}
+            previous_id = str(manifest.get("chat_id") or "")
+            if previous_id:
+                entity = await downloader.get_entity(chat_identifier)
+                current_id = str(getattr(entity, "id", ""))
+                if current_id not in _id_variants(previous_id):
+                    error = "所选目录的下载记录属于其他聊天，请核对群组和目录。"
+                    downloader.logger.error(error)
+                    return {"chat_id": chat_identifier, "error": error}
+        output_path_user = output_path_user.resolve()
         output_file = str(
             output_path_user.with_suffix(".json")
             if not output_path_user.suffix
@@ -793,7 +775,14 @@ async def process_chat_download(
     )
     existing_messages: List[Any] = []
     output_path = Path(output_file)
-    if not args.overwrite and since_id is None and output_path.exists():
+    # Serialized messages from a previous JSON / JSONL lack live media
+    # references. Fetch the selected range again for in-place repairs, so
+    # even old, missing files can be downloaded. Media .part files resume
+    # independently in MediaMixin.
+    refresh_media = in_place and args.media
+    if refresh_media:
+        downloader.logger.info("将重新核对所选范围的消息，跳过已有媒体并补下载缺失文件。")
+    elif not args.overwrite and since_id is None and output_path.exists():
         try:
             with open(output_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -823,7 +812,7 @@ async def process_chat_download(
 
     if args.overwrite:
         downloader.logger.info("Overwrite mode: starting fresh download")
-    elif since_id is None and not existing_messages:
+    elif not refresh_media and since_id is None and not existing_messages:
         downloader.logger.info("Starting new download")
 
     if args.overwrite:
@@ -837,7 +826,7 @@ async def process_chat_download(
         "total_limit": args.limit if args.limit > 0 else 0,
         "output_file": output_file,
         "silent": False,
-        "save_partial": not args.overwrite,
+        "save_partial": not (args.overwrite or refresh_media),
     }
     # --last-days takes priority over --min-date; N days = base_date + (N-1) preceding days (inclusive)
     if args.last_days is not None:
@@ -986,7 +975,8 @@ async def process_chat_download(
             f"Filtered to {len(messages)} messages in subchat {args.subchat}"
         )
 
-    topic_stem = "messages"
+    # Keep third-party messages.json/.txt untouched in every topic folder.
+    topic_stem = output_path.stem if direct and args.output else "messages"
     full_export_path: Optional[Path] = None
     if args.keywords:
         kw_list = [k.strip() for k in args.keywords.split(",") if k.strip()]
@@ -995,7 +985,7 @@ async def process_chat_download(
             downloader.logger.info(
                 f"Filtered to {len(messages)} messages matching keywords: {kw_list}"
             )
-            topic_stem = "messages_keywords"
+            topic_stem += "_keywords"
             if not args.output:
                 # output_file is the chat's full export: the matches must not
                 # replace it.
@@ -1042,12 +1032,15 @@ async def process_chat_download(
     # fall outside a windowed download. Best-effort: a failure must not block
     # the export. save_messages() reads downloader._forum_topic_titles.
     downloader._forum_topic_titles = {}
+    forum_entity = None
+    topics_loaded = False
     try:
         forum_entity = await downloader.get_entity(chat_identifier)
         if getattr(forum_entity, "forum", False):
             downloader._forum_topic_titles = await fetch_forum_topics(
                 downloader, forum_entity
             )
+            topics_loaded = True
     except Exception as e:  # pragma: no cover - network/permission dependent
         downloader.logger.debug(f"Could not fetch forum topics: {e}")
 
@@ -1055,10 +1048,10 @@ async def process_chat_download(
     topic_dirs: Dict[str, Path] = {}
     try:
         if args.split == "topics":
-            if args.subchat:
+            if args.subchat and not direct:
                 raise ValueError("--split topics is incompatible with --subchat")
 
-            entity = await downloader.get_entity(chat_identifier)
+            entity = forum_entity or await downloader.get_entity(chat_identifier)
             if not getattr(entity, "forum", False):
                 downloader.logger.warning(
                     "当前频道/群组未开启“话题(Forum)”模式，无法按话题拆分；"
@@ -1078,21 +1071,58 @@ async def process_chat_download(
                     reactions=args.reactions,
                 )
             else:
-                topics_map = await fetch_forum_topics(downloader, entity)
-                grouped = group_messages_by_topic(messages, topics_map)
+                topics_map = downloader._forum_topic_titles
+                if not topics_loaded:
+                    if direct:
+                        downloader.logger.warning("未能获取话题名称，将按话题 ID 匹配目录。")
+                    else:
+                        topics_map = await fetch_forum_topics(downloader, entity)
+                if args.subchat:
+                    tid = parse_subchat_id(args.subchat)
+                    title = topics_map.get(tid) or (
+                        GENERAL_TITLE if tid == 1 else f"topic_{tid}"
+                    )
+                    grouped = {str(tid): (title, messages)}
+                else:
+                    grouped = group_messages_by_topic(
+                        messages, topics_map, preserve_ids=direct
+                    )
                 output_path = Path(output_file)
                 ext = output_path.suffix or ".json"
+                directories = (
+                    TopicDirectories(output_path.parent, topics_map) if direct else None
+                )
 
-                for key, (title, msgs) in grouped.items():
+                # Resolve every destination before writing the first topic so
+                # ambiguous IDs cannot leave a partially updated library.
+                for key, (title, _) in grouped.items():
                     slug = _resolve_topic_dir_name(
                         output_path.parent,
                         title,
                         key,
-                        preserve_name=bool(getattr(args, "no_attachments_dir", False)),
+                        preserve_name=direct,
+                        directories=directories,
                     )
-                    topic_dir = output_path.parent / slug
-                    topic_dirs[key] = topic_dir
-                    split_file = topic_dir / f"{topic_stem}{ext}"
+                    topic_dirs[key] = output_path.parent / slug
+                    if in_place and directories and (aliases := directories.aliases_for(slug)):
+                        downloader._topic_media_aliases[topic_dirs[key]] = tuple(
+                            output_path.parent / name for name in aliases
+                        )
+                        downloader.logger.info(
+                            "话题 %s 的新文件保存到 %s，同时只读查重：%s",
+                            key, slug, "、".join(aliases),
+                        )
+
+                if refresh_media:
+                    downloader._group_media_index = GroupMediaIndex(output_path.parent)
+                    if downloader._group_media_index.by_key:
+                        downloader.logger.info(
+                            "群根目录中有 %d 个带消息编号的文件，将核对编号、大小和扩展名。",
+                            len(downloader._group_media_index.by_key),
+                        )
+
+                for key, (title, msgs) in grouped.items():
+                    split_file = topic_dirs[key] / f"{topic_stem}{ext}"
                     await save_messages_with_status(
                         downloader,
                         msgs,
@@ -1235,7 +1265,8 @@ async def process_chat_download(
     if args.media:
         if topic_dirs:
             result["result_attachments"] = [
-                str(d / "attachments") for d in topic_dirs.values()
+                str(downloader.get_attachments_dir(d / f"{topic_stem}{ext}"))
+                for d in topic_dirs.values()
             ]
         else:
             attachments_dir = downloader.get_attachments_dir(Path(output_file))
@@ -1309,6 +1340,7 @@ async def process_chat_download(
         )
         status_opts = {
             "media": bool(args.media),
+            "no_attachments_dir": direct,
             "comments": bool(args.comments),
             "comments_limit": args.comments_limit,
             "html": bool(args.export_html),
@@ -1329,6 +1361,15 @@ async def process_chat_download(
             eff_split = str(getattr(args, "split", None) or "")
 
         chat_dir_path = Path(output_file).parent
+        if direct:
+            exports = (
+                result_json_value
+                if isinstance(result_json_value, list)
+                else [result_json_value]
+            )
+            status_opts["export_paths"] = [
+                Path(path).relative_to(chat_dir_path).as_posix() for path in exports
+            ]
         save_download_status(
             chat_dir_path,
             chat_id=getattr(entity, "id", chat_identifier),

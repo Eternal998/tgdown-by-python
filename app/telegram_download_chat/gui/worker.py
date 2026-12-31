@@ -9,6 +9,7 @@ from typing import List
 
 from PySide6.QtCore import QThread, Signal
 
+from telegram_download_chat.core.media import EXIT_MEDIA_FAILED
 from telegram_download_chat.core.progress import PROGRESS_ENV_VAR, parse_progress_line
 from telegram_download_chat.paths import get_downloads_dir
 
@@ -367,17 +368,11 @@ class WorkerThread(QThread):
             if self._stopped_by_user:
                 self.log.emit("已保留未完成的 .part 断点文件，下次点击开始下载将接着续传。")
 
-            if p.exists():
-                # Get list of files with full paths and sort by modification time, newest first
-                all_files = []
-                for ext in ("*.json", "*.txt"):
-                    all_files.extend(f for f in p.rglob(ext) if f.is_file())
-                files.extend(
-                    str(f.absolute())
-                    for f in sorted(
-                        all_files, key=lambda x: x.stat().st_mtime, reverse=True
-                    )
-                )
+            try:
+                if p.is_dir():
+                    files = self._collect_exports(p)
+            except (OSError, ValueError, TypeError) as exc:
+                self.log.emit(f"无法列出生成文件：{exc}")
 
             # Clean up stop file if it exists
             if self._stop_file and self._stop_file.exists():
@@ -389,3 +384,20 @@ class WorkerThread(QThread):
             # Emit finished signal with collected files and the child's exit
             # code, so the window can tell a failure from a success.
             self.finished.emit(files, self._stopped_by_user, self._exit_code())
+
+    def _collect_exports(self, folder: Path) -> List[str]:
+        if "--no-attachments-dir" in self.cmd and "--output" in self.cmd:
+            # Imported folders can contain thousands of unrelated documents.
+            if self._stopped_by_user or self._exit_code() not in (0, EXIT_MEDIA_FAILED):
+                return []
+            from telegram_download_chat.core.completion import _direct_exports, _read_status_manifest
+
+            output = self.cmd[self.cmd.index("--output") + 1]
+            exports, _ = _direct_exports(folder, output, _read_status_manifest(folder) or {}, "topics")
+            paths = [
+                path.with_suffix(ext) for _, records in exports for path in records
+                for ext in (".json", ".txt") if path.with_suffix(ext).is_file()
+            ]
+        else:
+            paths = [path for ext in ("*.json", "*.txt") for path in folder.rglob(ext) if path.is_file()]
+        return [str(path.absolute()) for path in sorted(paths, key=lambda f: f.stat().st_mtime, reverse=True)]

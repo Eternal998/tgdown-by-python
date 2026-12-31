@@ -1,6 +1,8 @@
 # Ignore Python cache and accidental credential/session files
 __pycache__/
 *.py[cod]
+# Native modules are part of the bundled Windows runtime.
+!/runtime/**/*.pyd
 *.log
 *.part
 *.tmp

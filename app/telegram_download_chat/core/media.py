@@ -48,6 +48,20 @@ _CAT_LOCATIONS = "locations"
 _CAT_POLLS = "polls"
 _CAT_OTHER = "other"
 
+# Reuse other exporters' directory names, preserving spelling in attachment_path.
+MEDIA_CATEGORY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    _CAT_IMAGES: ("images", "photos", "pictures", "image", "photo", "图片", "照片", "图像"),
+    _CAT_VIDEOS: ("videos", "video", "视频"),
+    _CAT_AUDIO: ("audio", "audios", "music", "音频", "音乐"),
+    _CAT_STICKERS: ("stickers", "sticker", "贴纸", "表情包"),
+    _CAT_DOCUMENTS: ("documents", "files", "document", "文档", "文件"),
+    _CAT_ARCHIVES: ("archives", "archive", "压缩包"),
+    _CAT_CONTACTS: ("contacts", "联系人"),
+    _CAT_LOCATIONS: ("locations", "位置"),
+    _CAT_POLLS: ("polls", "投票"),
+    _CAT_OTHER: ("other", "others", "其他", "其它"),
+}
+
 _ARCHIVE_MIMES = {
     "application/zip",
     "application/x-zip-compressed",
@@ -278,15 +292,26 @@ _EXT_ALIASES: Dict[str, str] = {
 _EXT_VIDEO = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".flv", ".wmv", ".ts", ".m4v"}
 _EXT_IMAGE = {".jpg", ".jpeg", ".jpe", ".png", ".webp", ".gif", ".bmp", ".heic", ".avif"}
 _EXT_AUDIO = {".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".aac", ".wma"}
-_SKIP_IGNORED_SUFFIXES = (".part", ".part.meta", ".tmp", ".session", ".session-journal")
+_SKIP_IGNORED_SUFFIXES = (
+    ".part", ".part.meta", ".part.jsonl", ".tmp", ".temp", ".partial", ".crdownload",
+    ".download", ".aria2", ".td", ".!qb", ".session", ".session-journal",
+)
 _SKIP_IGNORED_NAMES = {
+    "desktop.ini",
+    "thumbs.db",
+    ".ds_store",
     ".download_status.json",
-    "messages.json",
-    "messages.txt",
-    "messages_unread.json",
-    "messages_unread.txt",
 }
 _LEADING_MSG_ID_RE = re.compile(r"^(\d{1,12})(?:[_\-\s.]|$)")
+# Third-party exports use <original>_<message id>_<32 hex digits>.<extension>.
+# The original name may itself start with digits. The trailing ID wins.
+_EXPORT_MSG_ID_RE = re.compile(r"_([0-9]{1,12})_[a-f0-9]{32}\.[^.]+$")
+_MARKED_MSG_ID_RE = re.compile(r"(?:^|[\s_-])(?:\[(\d{1,12})\]|msg[_-](\d{1,12}))(?:[\s_.-]|$)")
+_MEDIA_ID_RE = re.compile(r"(?<!\d)\d{13,20}(?!\d)")
+_EXPORT_NAME_RE = re.compile(
+    r"(?:tgdown_)?messages(?:_subchat_\d+|_unread)?(?:_keywords)?\.(?:json|txt|html|pdf)"
+)
+_is_junction = getattr(os.path, "isjunction", lambda path: False)
 # Minimum exact byte size for extension+size fallback matching (avoids tiny icon collisions).
 _SIZE_EXT_MATCH_MIN_BYTES = 64 * 1024
 
@@ -298,7 +323,7 @@ def _norm_ext(name_or_path: str) -> str:
 
 def _should_ignore_scan_file(name: str) -> bool:
     low = name.lower()
-    if low in _SKIP_IGNORED_NAMES:
+    if low in _SKIP_IGNORED_NAMES or _EXPORT_NAME_RE.fullmatch(low):
         return True
     return low.endswith(_SKIP_IGNORED_SUFFIXES)
 
@@ -319,28 +344,40 @@ def _iter_dir_files(
             try:
                 st_dir = cur.stat()
                 key = (st_dir.st_dev, st_dir.st_ino)
-                if key in visited_dirs:
-                    continue
-                visited_dirs.add(key)
+                # Some Windows network drives report a zero inode for every folder.
+                if st_dir.st_ino:
+                    if key in visited_dirs:
+                        continue
+                    visited_dirs.add(key)
             except OSError:
                 continue
             try:
+                # aria2 may preallocate the entire final file while a .aria2
+                # control file still exists. Collect names in one pass even on SMB.
+                unfinished = set()
+                candidates = []
                 with os.scandir(cur) as entries:
                     for entry in entries:
                         try:
                             if entry.is_dir(follow_symlinks=False):
-                                if depth < max_depth:
+                                if depth < max_depth and not _is_junction(entry.path):
                                     stack.append((Path(entry.path), depth + 1))
                                 continue
                             if not entry.is_file(follow_symlinks=False):
+                                continue
+                            if entry.name.lower().endswith(".aria2"):
+                                unfinished.add(os.path.normcase(entry.name[:-6]))
                                 continue
                             if _should_ignore_scan_file(entry.name):
                                 continue
                             sz = entry.stat(follow_symlinks=False).st_size
                             if sz > 0:
-                                yield Path(entry.path), sz
+                                candidates.append((Path(entry.path), sz))
                         except OSError:
                             continue
+                for fp, size in candidates:
+                    if not unfinished or os.path.normcase(fp.name) not in unfinished:
+                        yield fp, size
             except OSError:
                 continue
 
@@ -376,44 +413,138 @@ def scan_folder_summary(root: Path, *, max_depth: int = 10) -> Dict[str, Any]:
     }
 
 
+def _category_folders(root: Path) -> Dict[str, str]:
+    """Find existing type folders without following links into other topics or drives."""
+    names = {name for aliases in MEDIA_CATEGORY_ALIASES.values() for name in aliases}
+    found = {}
+    if root.is_dir():
+        with os.scandir(root) as entries:
+            for entry in entries:
+                key = entry.name.casefold()
+                if (
+                    key in names
+                    and entry.is_dir(follow_symlinks=False)
+                    and not _is_junction(entry.path)
+                ):
+                    found[key] = entry.name
+    return found
+
+
+def _library_filename(filename: str) -> str:
+    """Avoid Windows alternate streams and invalid or aliased path components."""
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", filename).rstrip(" .") or "media"
+
+
+class GroupMediaIndex:
+    """Index flat, tagged files once for forums with mixed export layouts."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.by_key: Dict[Tuple[str, int, str], Path] = {}
+        self.by_ref: Dict[str, Tuple[str, int]] = {}
+        self.document_exts: Set[str] = set()
+        categories = _category_folders(root)
+        folders = [root / name for name in categories.values()]
+        for file, size in _iter_dir_files(folders, max_depth=0):
+            match = _EXPORT_MSG_ID_RE.search(file.name.lower())
+            if not match:
+                continue
+            ext = _norm_ext(file.name)
+            self.by_key.setdefault((match[1], size, ext), file)
+            ref = "../" + file.relative_to(root).as_posix()
+            self.by_ref[os.path.normcase(ref)] = (match[1], size)
+            if file.parent.name.casefold() in MEDIA_CATEGORY_ALIASES[_CAT_DOCUMENTS]:
+                self.document_exts.add(ext)
+
+
 class ExternalMediaIndex:
     """In-memory index of files downloaded by other tools or stored in custom folders.
 
     Matches Telegram messages safely across naming conventions:
     1. ``<msg_id>_<filename>`` (case-insensitive)
     2. Exact original filename + exact byte size
-    3. Leading ``<msg_id>`` + exact byte size or filename suffix
+    3. Marked, leading or tagged message ID with matching size and extension in place
     4. Exact byte size + normalized extension (for files >= 64 KiB renamed by other tools)
     5. Unique exact filename match when Telegram does not supply a file size
     """
 
-    def __init__(self, roots: List[Path], *, max_depth: int = 10) -> None:
+    def __init__(
+        self, roots: List[Path], *, max_depth: int = 10, in_place: bool = False,
+        topic_aliases: Tuple[Path, ...] = (),
+        group_index: Optional[GroupMediaIndex] = None,
+    ) -> None:
         self.roots = [Path(r) for r in roots if r]
+        self.in_place = in_place
+        self.topic_aliases = topic_aliases
+        self.group_index = group_index
+        self.matched_aliases: Dict[str, Path] = {}
+        self.category_dirs: Dict[str, str] = {}
+        scan_roots = self.roots
+        if in_place:
+            # The only write destination is the primary topic. Other names
+            # for the same ID come from TopicDirectories, never from JSON.
+            root, = self.roots
+            if group_index and group_index.root != root.parent:
+                raise ValueError("群组索引与当前话题目录不匹配")
+            found = _category_folders(root)
+            scan_roots = [root, *(root / name for name in found.values())]
+            for alias in topic_aliases:
+                if alias.parent != root.parent or alias.is_symlink() or _is_junction(alias):
+                    continue
+                alias_dirs = _category_folders(alias)
+                scan_roots.extend([alias, *(alias / name for name in alias_dirs.values())])
+            self.category_dirs = {
+                cat: next((found[n] for n in aliases if n in found), cat)
+                for cat, aliases in MEDIA_CATEGORY_ALIASES.items()
+            }
+            self.has_archive_dir = any(n in found for n in MEDIA_CATEGORY_ALIASES[_CAT_ARCHIVES])
+            max_depth = 0
         self.total_files = 0
         self.total_bytes = 0
         self._by_name_size: Dict[Tuple[str, int], Path] = {}
         self._by_name: Dict[str, List[Tuple[int, Path]]] = {}
         self._by_size_ext: Dict[Tuple[int, str], Path] = {}
         self._by_msg_id: Dict[str, List[Tuple[str, int, Path]]] = {}
+        self._by_media_id: Dict[Tuple[str, int, str], Path] = {}
 
-        for fp, sz in _iter_dir_files(self.roots, max_depth=max_depth):
+        for fp, sz in _iter_dir_files(scan_roots, max_depth=max_depth):
             self.total_files += 1
             self.total_bytes += sz
             low = fp.name.lower()
             ext = _norm_ext(low)
             self._by_name_size.setdefault((low, sz), fp)
             self._by_name.setdefault(low, []).append((sz, fp))
-            if sz >= _SIZE_EXT_MATCH_MIN_BYTES and ext:
+            if not in_place and sz >= _SIZE_EXT_MATCH_MIN_BYTES and ext:
                 self._by_size_ext.setdefault((sz, ext), fp)
-            m = _LEADING_MSG_ID_RE.match(low)
+            m = _EXPORT_MSG_ID_RE.search(low) if in_place else None
+            m = m or _LEADING_MSG_ID_RE.match(low)
             if m:
                 self._by_msg_id.setdefault(m.group(1), []).append((low, sz, fp))
+            elif in_place and (marked := _MARKED_MSG_ID_RE.search(low)):
+                self._by_msg_id.setdefault(marked[1] or marked[2], []).append((low, sz, fp))
+            if in_place:
+                for media_id in _MEDIA_ID_RE.findall(low):
+                    self._by_media_id.setdefault((media_id, sz, ext), fp)
+
+    def attachment_ref(self, path: Path) -> str:
+        """Record only actual alias hits for the current HTML/PDF export."""
+        root, = self.roots
+        if path.is_relative_to(root):
+            return path.relative_to(root).as_posix()
+        ref = "../" + path.relative_to(root.parent).as_posix()
+        in_group = self.group_index and os.path.normcase(ref) in self.group_index.by_ref
+        if not in_group and not any(path.is_relative_to(alias) for alias in self.topic_aliases):
+            raise ValueError(f"文件不在当前话题目录内：{path}")
+        self.matched_aliases[ref] = path
+        return ref
 
     def match(
-        self, msg_id: str, filename: str, est_size: int
+        self, msg_id: str, filename: str, est_size: int, *, media_id: Optional[int] = None
     ) -> Optional[Tuple[Path, int, str]]:
         """Return ``(path, size, reason)`` if a local file matches, else ``None``."""
         fname_low = (filename or "").lower()
+        if self.in_place and fname_low:
+            fname_low = _library_filename(fname_low)
         ext = _norm_ext(fname_low)
         mid = str(msg_id or "").strip()
 
@@ -430,16 +561,16 @@ class ExternalMediaIndex:
             if fp is not None:
                 return fp, est_size, "name_size"
 
-        # 3. Leading <msg_id> with matching byte size or filename suffix
+        # 3. Recognized <msg_id> with matching byte size or filename suffix
         if mid:
             entries = self._by_msg_id.get(mid, ())
             if est_size > 0:
                 for _low, sz, fp in entries:
                     if sz == est_size:
                         f_ext = _norm_ext(_low)
-                        if not ext or not f_ext or f_ext == ext:
+                        if f_ext == ext or (not self.in_place and (not ext or not f_ext)):
                             return fp, sz, "id_size"
-            if fname_low:
+            if fname_low and est_size <= 0:
                 for low, sz, fp in entries:
                     if (
                         low == fname_low
@@ -449,6 +580,23 @@ class ExternalMediaIndex:
                     ):
                         if sz > 0:
                             return fp, sz, "id_suffix"
+
+        # In a shared output folder, neither size + extension alone nor an
+        # unverified original name are sufficient to call a download complete.
+        if self.in_place:
+            if media_id and est_size > 0 and ext:
+                # Another client may export as photo_<telegram_id>.jpeg or
+                # append the document ID to a human-readable file name.
+                fp = self._by_media_id.get((str(media_id), est_size, ext))
+                if fp is not None:
+                    return fp, est_size, "media_id_size"
+            if self.group_index and mid and est_size > 0 and ext:
+                # The group root may contain messages filed before the other
+                # client knew their topic. Never reuse by filename alone here.
+                fp = self.group_index.by_key.get((mid, est_size, ext))
+                if fp is not None:
+                    return fp, est_size, "group_id_size"
+            return None
 
         # 4. Exact byte size + normalized extension (>= 64 KiB) for renamed media
         if est_size >= _SIZE_EXT_MATCH_MIN_BYTES and ext:
@@ -463,6 +611,41 @@ class ExternalMediaIndex:
                 return matches[0][1], matches[0][0], "name_only"
 
         return None
+
+
+def _shared_download_target(path: Path, media_id: Optional[int], size: Optional[int]) -> Path:
+    """Keep conflicting files and foreign partials intact in an imported library."""
+    if path.parent.is_symlink() or _is_junction(path.parent):
+        raise OSError(f"拒绝写入链接指向的分类目录: {path.parent}")
+    for counter in range(1000):
+        candidate = path if not counter else path.with_name(
+            f"{path.stem} (补下载 {counter}){path.suffix}"
+        )
+        if os.path.lexists(str(candidate) + ".aria2"):
+            continue
+        if os.path.lexists(candidate):
+            # A file may have appeared since the scan or in a previous pass.
+            if not candidate.is_symlink() and candidate.is_file():
+                actual = candidate.stat().st_size
+                if actual > 0 and (not size or actual == size):
+                    return candidate
+            continue
+        part = candidate.with_name(candidate.name + ".part")
+        meta = candidate.with_name(candidate.name + ".part.meta")
+        if not os.path.lexists(part) and not os.path.lexists(meta):
+            return candidate
+        # Never send an unrecognized partial into the legacy cleanup path.
+        if not media_id or not size or meta.is_symlink() or part.is_symlink():
+            continue
+        try:
+            if not part.is_file() or part.stat().st_size > size or meta.stat().st_size > 4096:
+                continue
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("id") == media_id and data.get("size") == size:
+                return candidate
+        except (OSError, ValueError):
+            continue
+    raise FileExistsError(f"无法为文件找到空闲名称: {path}")
 
 
 class MediaMixin:
@@ -591,7 +774,27 @@ class MediaMixin:
             return None
 
         category = self._get_media_category(media)
+        index = getattr(self, "_external_media_index", None)
+        shared = (
+            isinstance(index, ExternalMediaIndex)
+            and index.in_place and index.roots == [attachments_dir]
+        )
+        if shared:
+            # Some clients store archives under documents even in a new topic.
+            if (
+                category in (_CAT_ARCHIVES, _CAT_OTHER) and index.group_index
+                and not index.has_archive_dir and _norm_ext(filename) in index.group_index.document_exts
+            ):
+                category = _CAT_DOCUMENTS
+            category = index.category_dirs.get(category, category)
+            filename = _library_filename(filename)
         download_to = attachments_dir / category / f"{message_id}_{filename}"
+        if shared:
+            obj, size = self._extract_binary_object(media)
+            target = _shared_download_target(download_to, getattr(obj, "id", None), size)
+            if target != download_to:
+                self.logger.info("保留同名文件或临时文件，改用 %s", target.name)
+            download_to = target
 
         # Skip if already downloaded from a previous run (ignore empty 0-byte files)
         if download_to.exists() and download_to.stat().st_size > 0:
@@ -766,6 +969,19 @@ class MediaMixin:
         part_path = download_to.with_name(f"{download_to.name}.part")
         meta_path = download_to.with_name(f"{download_to.name}.part.meta")
 
+        def _publish(source: Path, expected_size: Optional[int]) -> None:
+            if getattr(getattr(self, "_external_media_index", None), "in_place", False):
+                if expected_size and source.stat().st_size != expected_size:
+                    raise OSError("文件大小与预期不符，未保存为已完成文件")
+                if os.name == "nt":
+                    # Unlike replace(), Windows rename fails if another downloader
+                    # published a file at this path while the transfer was running.
+                    source.rename(download_to)
+                    return
+                if os.path.lexists(download_to):
+                    raise FileExistsError(download_to)
+            os.replace(source, download_to)
+
         def _cleanup_part_and_meta() -> None:
             for p in (part_path, meta_path):
                 try:
@@ -874,7 +1090,7 @@ class MediaMixin:
 
             resume_offset = _read_valid_resume_offset(target_obj, target_size)
             if resume_offset >= target_size and part_path.exists():
-                os.replace(part_path, download_to)
+                _publish(part_path, target_size)
                 _cleanup_meta_only()
                 return True
 
@@ -914,7 +1130,7 @@ class MediaMixin:
                     progress_callback=_make_progress_cb(resume_offset),
                 )
             if part_path.exists() and part_path.stat().st_size > 0:
-                os.replace(part_path, download_to)
+                _publish(part_path, target_size)
                 _cleanup_meta_only()
                 return True
             return False
@@ -936,6 +1152,8 @@ class MediaMixin:
                         await self._maybe_restore_threads()
                         return download_to
                     break
+                except FileExistsError:
+                    raise
                 except Exception as e:
                     # Keep .part and .part.meta intact so retries / thread switches resume!
                     if _is_expired_ref_error(e) and not refetched:
@@ -985,6 +1203,8 @@ class MediaMixin:
                     active_obj, active_size, 1, ignore_threshold=True
                 ):
                     return download_to
+            except FileExistsError:
+                raise
             except Exception as e:
                 if _is_expired_ref_error(e) and not refetched:
                     fresh = await self._refetch_message(active_msg, message_id)
@@ -1035,7 +1255,7 @@ class MediaMixin:
         actual_path = Path(downloaded) if downloaded else part_path
         if actual_path.exists() and actual_path.stat().st_size > 0:
             if actual_path != download_to:
-                os.replace(actual_path, download_to)
+                _publish(actual_path, active_size)
             _cleanup_meta_only()
             return download_to
         _cleanup_part_and_meta()
@@ -1419,25 +1639,41 @@ class MediaMixin:
                 pass
             return existing
 
-        existing_on_disk = _scan_existing_attachments(attachments_dir)
-
         skip_dirs = [
             Path(p) for p in (getattr(self, "_skip_existing_dirs", None) or []) if str(p).strip()
         ]
+        in_place = False
+        topic_aliases = ()
+        group_index = None
+        if len(skip_dirs) == 1 and getattr(self, "_no_attachments_dir", False):
+            in_place = attachments_dir.resolve().is_relative_to(skip_dirs[0].resolve())
+            if in_place:
+                skip_dirs = [attachments_dir]
+                topic_aliases = getattr(self, "_topic_media_aliases", {}).get(attachments_dir, ())
+                group_index = getattr(self, "_group_media_index", None)
+
+        # Only one media scan per topic. The shared-folder index below covers
+        # our own files too and verifies their sizes before counting them.
+        existing_on_disk = {} if in_place else _scan_existing_attachments(attachments_dir)
         ext_index: Optional[ExternalMediaIndex] = None
         if skip_dirs:
             cached_idx = getattr(self, "_external_media_index", None)
             if (
                 isinstance(cached_idx, ExternalMediaIndex)
                 and cached_idx.roots == skip_dirs
+                and cached_idx.in_place == in_place
+                and cached_idx.topic_aliases == topic_aliases
+                and cached_idx.group_index is group_index
             ):
                 ext_index = cached_idx
             else:
-                ext_index = ExternalMediaIndex(skip_dirs)
+                ext_index = ExternalMediaIndex(
+                    skip_dirs, in_place=in_place, topic_aliases=topic_aliases, group_index=group_index,
+                )
                 self._external_media_index = ext_index
                 self.logger.info(
                     "参考目录已扫描: %s（共 %d 个文件 / %.1f MB）",
-                    ", ".join(str(p) for p in skip_dirs),
+                    ", ".join(str(p) for p in (*skip_dirs, *topic_aliases)),
                     ext_index.total_files,
                     ext_index.total_bytes / _BYTES_PER_MB,
                 )
@@ -1463,7 +1699,7 @@ class MediaMixin:
             downloadable_count += 1
             msg_id = _msg_id_str(msg)
             cat = self._get_media_category(media)
-            _, fsize = self._extract_binary_object(media)
+            binary, fsize = self._extract_binary_object(media)
             est_size = int(fsize) if isinstance(fsize, int) and fsize > 0 else 0
 
             disk_size = None
@@ -1480,11 +1716,12 @@ class MediaMixin:
                 continue
 
             if ext_index is not None and msg_id:
-                ext_hit = ext_index.match(msg_id, filename, est_size)
+                ext_hit = ext_index.match(msg_id, filename, est_size, media_id=getattr(binary, "id", None))
                 if ext_hit is not None:
                     matched_path, matched_size, reason = ext_hit
-                    results[msg_id] = relative_attachment_path(
-                        matched_path, attachments_dir
+                    results[msg_id] = (
+                        ext_index.attachment_ref(matched_path)
+                        if in_place else relative_attachment_path(matched_path, attachments_dir)
                     )
                     self._media_stats.cached_files += 1
                     self._media_stats.cached_bytes += matched_size

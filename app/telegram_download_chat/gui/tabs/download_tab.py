@@ -1,6 +1,7 @@
 """Download tab for the Telegram Download Chat GUI."""
 
 import logging
+import os
 from pathlib import Path
 import threading
 from typing import Any, Dict
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
     QToolButton,
@@ -30,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from telegram_download_chat.paths import get_downloads_dir
+from ..widgets.existing_folder import FolderEdit, FolderPreview, check_folder, export_path, group_path
 
 CHAT_HINT_ITEMS = [
     ("收藏夹 (Saved Messages)", "me"),
@@ -77,6 +80,10 @@ class DownloadTab(QWidget):
         self._bound_chat_id: str = ""
         self._bound_chat_name: str = ""
         self._completion_seq = 0
+        self._group_folders = {}
+        self._folder_chat = ""
+        self._normal_options = None
+        self._media_counts = {}
         self._hot_save_timer = QTimer(self)
         self._hot_save_timer.setSingleShot(True)
         self._hot_save_timer.setInterval(300)
@@ -101,6 +108,28 @@ class DownloadTab(QWidget):
         return date_edit.date() > date_edit.minimumDate()
 
     def _setup_ui(self):
+        self.setStyleSheet("""
+            QGroupBox {
+                background: palette(base);
+                border: 1px solid palette(midlight);
+                border-radius: 7px;
+                margin-top: 8px;
+                padding-top: 4px;
+                font-weight: 600;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                subcontrol-position: top left;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QRadioButton:checked { color: #087f72; font-weight: 600; }
+            QRadioButton { spacing: 6px; }
+            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit { min-height: 23px; }
+            QLineEdit { padding: 0 5px; }
+            QLineEdit:focus { border: 1px solid #0d9488; border-radius: 3px; }
+            QPushButton { min-height: 22px; padding: 1px 9px; }
+        """)
         outer_layout = QVBoxLayout(self)
         outer_layout.setContentsMargins(6, 6, 6, 6)
         outer_layout.setSpacing(8)
@@ -112,7 +141,7 @@ class DownloadTab(QWidget):
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(2, 2, 6, 2)
-        layout.setSpacing(10)
+        layout.setSpacing(6)
 
         self._setup_target_and_path_group(layout)
         self._setup_options_and_speed_group(layout)
@@ -125,10 +154,13 @@ class DownloadTab(QWidget):
         self._setup_buttons(outer_layout)
 
     def _setup_target_and_path_group(self, parent_layout: QVBoxLayout):
-        group = QGroupBox("目标频道与保存路径")
+        group = QGroupBox("下载目标与保存方式")
+        self.destination_group = group
         form = QFormLayout(group)
-        form.setContentsMargins(10, 12, 10, 10)
-        form.setSpacing(8)
+        form.setContentsMargins(12, 10, 12, 10)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(6)
+        form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
 
         self.chat_edit = QLineEdit()
         self.chat_edit.setClearButtonEnabled(True)
@@ -144,7 +176,7 @@ class DownloadTab(QWidget):
         self.chat_history_combo.setMaximumWidth(220)
         self.chat_history_combo.setToolTip("快速选择历史抓取过的频道/群组")
 
-        self.pick_chat_btn = QPushButton("🔄 获取群组列表")
+        self.pick_chat_btn = QPushButton("获取群组列表")
         self.pick_chat_btn.setToolTip("从当前已登录 Telegram 账号读取所有已加入的群组/频道（含私有群与锁定群）")
         self.pick_chat_btn.clicked.connect(self._open_chat_picker)
 
@@ -153,18 +185,55 @@ class DownloadTab(QWidget):
         chat_row.addWidget(self.chat_edit, 1)
         chat_row.addWidget(self.chat_history_combo)
         chat_row.addWidget(self.pick_chat_btn)
-        form.addRow("频道 / 群组:", chat_row)
+        form.addRow("频道 / 群组", chat_row)
 
         self.selected_chat_info_label = QLabel("未选择目标")
         self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
+        self.selected_chat_info_label.setTextFormat(Qt.PlainText)
+        self.selected_chat_info_label.setWordWrap(True)
         form.addRow("", self.selected_chat_info_label)
+
+        modes = QHBoxLayout()
+        modes.setSpacing(16)
+        self.standard_mode = QRadioButton("常规下载")
+        self.existing_mode = QRadioButton("接续已有群目录")
+        self.standard_mode.setChecked(True)
+        self.mode_hint = QLabel()
+        self.mode_hint.setWordWrap(True)
+        self.mode_hint.setStyleSheet("color: #64748b; font-size: 12px;")
+        modes.addWidget(self.standard_mode)
+        modes.addWidget(self.existing_mode)
+        modes.addWidget(self.mode_hint, 1)
+        form.addRow("保存方式", modes)
+
+        self.download_dir_edit = QLineEdit()
+        self.download_dir_edit.setPlaceholderText(str(get_downloads_dir()))
+        self.download_dir_edit.setToolTip("所有聊天记录、评论和媒体文件的默认保存目录")
+        self.group_dir_edit = FolderEdit()
+        self.group_dir_edit.setClearButtonEnabled(True)
+        self.group_dir_edit.setPlaceholderText("选择或拖入原来的群组文件夹，支持粘贴路径")
+        self.group_dir_edit.setToolTip("文件保存在原来的群组目录中，其他群组的下载位置不受影响。")
+        self.browse_dir_btn = QPushButton()
+        self.browse_dir_btn.clicked.connect(self._browse_download_dir)
+        btn_open_dir = QPushButton("打开目录")
+        btn_open_dir.clicked.connect(self._open_current_download_dir)
+        self.dir_label = QLabel()
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(6)
+        dir_row.addWidget(self.download_dir_edit, 1)
+        dir_row.addWidget(self.group_dir_edit, 1)
+        dir_row.addWidget(self.browse_dir_btn)
+        dir_row.addWidget(btn_open_dir)
+        form.addRow(self.dir_label, dir_row)
+
+        self.folder_preview = FolderPreview(_format_bytes)
+        form.addRow("", self.folder_preview)
 
         self.completion_status_label = QLabel("⏳ 等待选择目标…")
         self.completion_status_label.setWordWrap(True)
         self.completion_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
 
-        self.check_completion_btn = QPushButton("🔍 核验完成度")
-        self.check_completion_btn.setMaximumWidth(115)
+        self.check_completion_btn = QPushButton("核验完成度")
         self.check_completion_btn.setToolTip(
             "检查当前聊天的本地下载目录、消息、断点 (.part) 及所有已勾选项是否完整下载完毕"
         )
@@ -176,27 +245,12 @@ class DownloadTab(QWidget):
         comp_row.setSpacing(6)
         comp_row.addWidget(self.completion_status_label, 1)
         comp_row.addWidget(self.check_completion_btn, 0, Qt.AlignTop)
-        form.addRow("完成状态:", comp_row)
-
-        self.download_dir_edit = QLineEdit()
-        self.download_dir_edit.setPlaceholderText(str(get_downloads_dir()))
-        self.download_dir_edit.setToolTip("所有聊天记录、评论和媒体文件的默认保存目录")
-        btn_dir = QPushButton("更改目录…")
-        btn_dir.clicked.connect(self._browse_download_dir)
-        btn_open_dir = QPushButton("打开目录")
-        btn_open_dir.clicked.connect(self._open_current_download_dir)
-
-        dir_row = QHBoxLayout()
-        dir_row.setSpacing(6)
-        dir_row.addWidget(self.download_dir_edit, 1)
-        dir_row.addWidget(btn_dir)
-        dir_row.addWidget(btn_open_dir)
-        form.addRow("保存目录:", dir_row)
+        form.addRow("完成状态", comp_row)
 
         parent_layout.addWidget(group)
 
     def _setup_options_and_speed_group(self, parent_layout: QVBoxLayout):
-        group = QGroupBox("下载内容与速度优化")
+        group = QGroupBox("下载内容与速度")
         vbox = QVBoxLayout(group)
         vbox.setContentsMargins(10, 12, 10, 10)
         vbox.setSpacing(8)
@@ -205,7 +259,8 @@ class DownloadTab(QWidget):
         grid.setHorizontalSpacing(18)
         grid.setVerticalSpacing(6)
 
-        self.media_chk = QCheckBox("下载媒体文件 (图片/视频/音频/文档)")
+        self.media_chk = QCheckBox("下载媒体文件")
+        self.media_chk.setToolTip("包括图片、视频、音频和文档")
         self.comments_chk = QCheckBox("抓取频道评论区")
         self.html_chk = QCheckBox("导出 HTML 交互网页")
         self.pdf_chk = QCheckBox("导出 PDF 文档")
@@ -227,10 +282,13 @@ class DownloadTab(QWidget):
         comments_row.addStretch()
 
         grid.addWidget(self.media_chk, 0, 0)
-        grid.addLayout(comments_row, 0, 1)
+        grid.addLayout(comments_row, 0, 1, 1, 2)
         grid.addWidget(self.html_chk, 1, 0)
         grid.addWidget(self.pdf_chk, 1, 1)
-        grid.addWidget(self.overwrite_chk, 2, 0)
+        grid.addWidget(self.overwrite_chk, 1, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(2, 1)
 
         from ..utils.styles import style_checkboxes
 
@@ -289,7 +347,7 @@ class DownloadTab(QWidget):
         self.download_order_combo.addItem("按消息原本顺序", "default")
         self.download_order_combo.setToolTip("支持下载中随时热切换下一批文件的下载顺序")
 
-        self.hot_status_label = QLabel("💡 以上速度与顺序参数支持下载中实时热切换")
+        self.hot_status_label = QLabel("下载中也可调整速度和顺序")
         self.hot_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
 
         order_row.addWidget(QLabel("下载先后顺序:"))
@@ -308,7 +366,9 @@ class DownloadTab(QWidget):
         v.setSpacing(4)
 
         self.filter_toggle_btn = QToolButton()
-        self.filter_toggle_btn.setText("▶ 范围、日期与高级筛选（点击展开）")
+        self.filter_toggle_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.filter_toggle_btn.setArrowType(Qt.RightArrow)
+        self.filter_toggle_btn.setText("范围、日期与高级筛选")
         self.filter_toggle_btn.setAutoRaise(True)
         self.filter_toggle_btn.setCursor(Qt.PointingHandCursor)
         self.filter_toggle_btn.setStyleSheet("QToolButton { font-weight: bold; border: none; }")
@@ -383,7 +443,7 @@ class DownloadTab(QWidget):
         self.split_combo.addItem("按月拆分", "month")
         self.split_combo.addItem("按年拆分", "year")
         self.split_combo.addItem("按话题拆分 (仅论坛话题群)", "topics")
-        self.split_combo.setMaximumWidth(180)
+        self.split_combo.setMaximumWidth(230)
 
         sort_split_row = QHBoxLayout()
         sort_split_row.addWidget(self.sort_combo)
@@ -397,6 +457,7 @@ class DownloadTab(QWidget):
         self.output_edit.setClearButtonEnabled(True)
         self.output_edit.setPlaceholderText("留空则按频道名自动保存到上方目录")
         btn_out = QPushButton("选择文件…")
+        self.browse_output_btn = btn_out
         btn_out.clicked.connect(self._browse_output)
         out_row = QHBoxLayout()
         out_row.addWidget(self.output_edit, 1)
@@ -427,64 +488,60 @@ class DownloadTab(QWidget):
     def _apply_filter_expanded(self, visible: bool):
         self._filter_expanded = bool(visible)
         self.settings_widget.setVisible(self._filter_expanded)
-        self.filter_toggle_btn.setText(
-            "▼ 范围、日期与高级筛选" if self._filter_expanded else "▶ 范围、日期与高级筛选（点击展开）"
-        )
+        self.filter_toggle_btn.setArrowType(Qt.DownArrow if self._filter_expanded else Qt.RightArrow)
 
     def _setup_buttons(self, parent_layout):
+        footer = QHBoxLayout()
+        footer.setSpacing(16)
+        actions = QVBoxLayout()
+        actions.setSpacing(4)
         btn_layout = QHBoxLayout()
-        btn_layout.setSpacing(10)
+        btn_layout.setSpacing(6)
 
-        self.start_btn = QPushButton("▶ 开始下载")
+        self.start_btn = QPushButton("开始下载")
         self.start_btn.setFixedHeight(38)
         self.start_btn.setCursor(Qt.PointingHandCursor)
         self.start_btn.setStyleSheet("""
             QPushButton {
-                background-color: #4CAF50;
+                background-color: #087f72;
                 color: white;
                 border: none;
                 border-radius: 4px;
                 font-weight: bold;
                 padding: 8px 18px;
-                min-width: 120px;
+                min-width: 88px;
             }
             QPushButton:disabled {
-                background-color: #666666;
-                color: #aaaaaa;
+                background-color: #e2e8f0;
+                color: #64748b;
             }
             QPushButton:hover:enabled {
-                background-color: #45a049;
+                background-color: #06695f;
             }
             QPushButton:pressed:enabled {
-                background-color: #3d8b40;
+                background-color: #064e46;
             }
         """)
         btn_layout.addWidget(self.start_btn)
 
-        self.loading_label = QLabel("")
-        self.loading_label.setFixedSize(24, 24)
-        self.loading_label.setAlignment(Qt.AlignCenter)
-        self.loading_label.hide()
-        btn_layout.addWidget(self.loading_label)
-
-        self.stop_btn = QPushButton("■ 停止")
+        self.stop_btn = QPushButton("停止")
         self.stop_btn.setFixedHeight(38)
         self.stop_btn.setCursor(Qt.PointingHandCursor)
         self.stop_btn.setEnabled(False)
         self.stop_btn.setToolTip("立即停止下载并保留半截文件进度（下次可续传）")
         self.stop_btn.setStyleSheet("""
             QPushButton {
-                background-color: #f44336;
+                background-color: #b93832;
                 color: white;
                 border: none;
                 border-radius: 4px;
                 font-weight: bold;
                 padding: 8px 16px;
-                min-width: 85px;
+                min-width: 48px;
             }
             QPushButton:disabled {
-                background-color: #666666;
-                color: #aaaaaa;
+                background-color: #e2e8f0;
+                color: #64748b;
             }
             QPushButton:hover:enabled {
                 background-color: #d32f2f;
@@ -494,18 +551,20 @@ class DownloadTab(QWidget):
             }
         """)
         btn_layout.addWidget(self.stop_btn)
-
-        btn_layout.addStretch()
-
-        button_container = QWidget()
-        button_container.setLayout(btn_layout)
-        parent_layout.addWidget(button_container)
+        self.run_summary = QLabel()
+        self.run_summary.setWordWrap(True)
+        self.run_summary.setStyleSheet("color: #0f766e; font-weight: 600;")
+        actions.addLayout(btn_layout)
+        actions.addWidget(self.run_summary)
+        self.run_summary.hide()
+        footer.addLayout(actions)
 
         # Dual progress panel: total size (bytes) + task/file count
-        self.progress_panel = QGroupBox("下载进度")
+        self.progress_panel = QWidget()
         progress_form = QFormLayout(self.progress_panel)
-        progress_form.setContentsMargins(10, 10, 10, 8)
-        progress_form.setSpacing(6)
+        progress_form.setContentsMargins(0, 0, 0, 0)
+        progress_form.setSpacing(5)
+        progress_form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         self.bytes_progress_bar = QProgressBar()
         self.bytes_progress_bar.setTextVisible(True)
@@ -523,11 +582,11 @@ class DownloadTab(QWidget):
                 font-weight: bold;
             }
             QProgressBar::chunk {
-                background-color: #0ea5e9;
+                background-color: #0369a1;
                 border-radius: 4px;
             }
         """)
-        progress_form.addRow("总大小:", self.bytes_progress_bar)
+        progress_form.addRow("总大小", self.bytes_progress_bar)
 
         self.progress = QProgressBar()
         self.progress.setTextVisible(True)
@@ -536,9 +595,7 @@ class DownloadTab(QWidget):
         self.progress.setFixedHeight(22)
         self.progress.setFormat("待机")
 
-        from ..utils.styles import style_progress_bar
-
-        style_progress_bar(self.progress)
+        self.progress.setStyleSheet(self.bytes_progress_bar.styleSheet().replace("#0369a1", "#087f72"))
 
         self.progress_animation = QPropertyAnimation(self.progress, b"value")
         self.progress_animation.setDuration(2000)
@@ -546,10 +603,13 @@ class DownloadTab(QWidget):
         self.progress_animation.setEndValue(100)
         self.progress_animation.setLoopCount(-1)
 
-        progress_form.addRow("文件/消息:", self.progress)
-        parent_layout.addWidget(self.progress_panel)
+        progress_form.addRow("文件 / 消息", self.progress)
+        footer.addWidget(self.progress_panel, 1)
+        parent_layout.addLayout(footer)
 
     def _connect_signals(self):
+        self.existing_mode.toggled.connect(self._apply_save_mode)
+        self.group_dir_edit.textChanged.connect(self._on_group_path_changed)
         self.start_btn.clicked.connect(self.start_download)
         self.stop_btn.clicked.connect(self.stop_download)
         self.chat_edit.returnPressed.connect(self.start_download)
@@ -587,6 +647,99 @@ class DownloadTab(QWidget):
         ):
             chk.toggled.connect(self._schedule_form_save)
 
+    def _remember_group_folder(self):
+        if not self._folder_chat:
+            return
+        path = self.group_dir_edit.text().strip()
+        if path:
+            self._group_folders[self._folder_chat] = {
+                "path": path, "active": self.existing_mode.isChecked(),
+            }
+        else:
+            self._group_folders.pop(self._folder_chat, None)
+
+    def _bind_group_folder(self, settings=None):
+        """Switch bindings even when a chat is picked with edit signals blocked."""
+        target = self._resolve_chat_target()
+        if settings is not None:
+            folders = settings.get("group_folders", {})
+            self._group_folders = dict(folders) if isinstance(folders, dict) else {}
+        elif target == self._folder_chat or self._loading_settings:
+            return
+        else:
+            self._remember_group_folder()
+        self._folder_chat = target
+        item = self._group_folders.get(target) or {}
+        if not isinstance(item, dict):
+            item = {}
+        self.group_dir_edit.blockSignals(True)
+        self.group_dir_edit.setText(str(item.get("path") or ""))
+        self.group_dir_edit.blockSignals(False)
+        # Never carry a directory into another chat, even during manual typing.
+        active = item.get("active", self.existing_mode.isChecked())
+        if bool(active) != self.existing_mode.isChecked():
+            (self.existing_mode if active else self.standard_mode).setChecked(True)
+        else:
+            self._apply_save_mode(bool(active))
+        self.run_summary.hide()
+
+    def _apply_save_mode(self, existing: bool):
+        self.dir_label.setText("已有群目录" if existing else "默认目录")
+        self.browse_dir_btn.setText("选择群目录…" if existing else "更改目录…")
+        self.browse_dir_btn.setEnabled(not existing or bool(self._folder_chat))
+        self.download_dir_edit.setVisible(not existing)
+        self.group_dir_edit.setVisible(existing)
+        self.group_dir_edit.setEnabled(bool(self._folder_chat))
+        self.folder_preview.setVisible(existing)
+        self.mode_hint.setText(
+            "群组 / 话题 / 类型，普通群直接按类型保存。匹配成功的文件会跳过。"
+            if existing else "在默认目录下按群组建文件夹，也可在高级筛选里指定输出文件。"
+        )
+        self.start_btn.setText("开始补下载" if existing else "开始下载")
+        self.run_summary.hide()
+        # Temporarily display the effective options without polluting normal downloads.
+        if existing and self._normal_options is None:
+            self._normal_options = self._standard_values()
+            self.media_chk.setChecked(True)
+            self.overwrite_chk.setChecked(False)
+            self.split_combo.setCurrentIndex(self.split_combo.findData("topics"))
+            self.output_edit.clear()
+        elif not existing and self._normal_options is not None:
+            opts, self._normal_options = self._normal_options, None
+            self.media_chk.setChecked(opts["media"])
+            self.overwrite_chk.setChecked(opts["overwrite"])
+            self.split_combo.setCurrentIndex(self.split_combo.findData(opts["split"] or None))
+            self.output_edit.setText(opts["output"])
+        self.output_edit.setPlaceholderText(
+            "接续模式自动保存为 tgdown_messages 系列文件" if existing
+            else "留空则按频道名自动保存到上方目录"
+        )
+        for control in (self.media_chk, self.overwrite_chk, self.split_combo,
+                        self.output_edit, self.browse_output_btn):
+            control.setEnabled(not existing)
+        self._on_group_path_changed()
+
+    def _standard_values(self):
+        return self._normal_options or {
+            "media": self.media_chk.isChecked(),
+            "overwrite": self.overwrite_chk.isChecked(),
+            "split": self.split_combo.currentData() or "",
+            "output": self.output_edit.text().strip(),
+        }
+
+    def _on_group_path_changed(self, *_args):
+        self._completion_seq += 1
+        self.run_summary.hide()
+        self.folder_preview.schedule(
+            self.group_dir_edit.text() if self.existing_mode.isChecked() else ""
+        )
+        if not self._loading_settings:
+            self._remember_group_folder()
+            self._schedule_form_save()
+
+    def _group_output(self) -> Path:
+        return export_path(group_path(self.group_dir_edit.text()), self.subchat_edit.text().strip())
+
     def _schedule_form_save(self, *_args):
         if self._loading_settings:
             return
@@ -600,6 +753,7 @@ class DownloadTab(QWidget):
 
     def _collect_completion_options(self) -> Dict[str, Any]:
         return {
+            "no_attachments_dir": self.existing_mode.isChecked(),
             "media": self.media_chk.isChecked(),
             "comments": self.comments_chk.isChecked(),
             "comments_limit": self.comments_limit_combo.currentData(),
@@ -633,6 +787,14 @@ class DownloadTab(QWidget):
         known_name = self._bound_chat_name or self._lookup_chat_name(target)
         opts = self._collect_completion_options()
         out_file = self.output_edit.text().strip()
+        if self.existing_mode.isChecked():
+            try:
+                out_file = str(self._group_output())
+            except (ValueError, RuntimeError) as exc:
+                self._on_completion_checked(seq, {
+                    "state": "idle", "headline": str(exc) if target else "请先选择频道或群组。",
+                })
+                return
 
         if force and hasattr(self, "completion_status_label"):
             self.completion_status_label.setText("⏳ 正在核验本地文件与已勾选项…")
@@ -666,7 +828,10 @@ class DownloadTab(QWidget):
                     "done_parts": [],
                     "chat_dir": "",
                 }
-            self.completion_checked.emit(seq, res)
+            try:
+                self.completion_checked.emit(seq, res)
+            except RuntimeError:
+                pass  # The window closed while checking a network folder.
 
         threading.Thread(target=_bg, daemon=True).start()
 
@@ -732,7 +897,7 @@ class DownloadTab(QWidget):
 
     def _reset_hot_status_label(self):
         if hasattr(self, "hot_status_label"):
-            self.hot_status_label.setText("💡 以上速度与顺序参数支持下载中实时热切换")
+            self.hot_status_label.setText("下载中也可调整速度和顺序")
             self.hot_status_label.setStyleSheet("color: #64748b; font-size: 12px;")
 
     def _register_chat_mapping(self, target_id: str, title: str):
@@ -808,10 +973,11 @@ class DownloadTab(QWidget):
     def _update_selected_chat_info(self):
         if not hasattr(self, "selected_chat_info_label"):
             return
+        self._bind_group_folder()
         text = self.chat_edit.text().strip()
         if not text:
             self.selected_chat_info_label.setText(
-                "未选择目标（可输入 @用户名/链接，或点右侧「获取群组列表」直接选群）"
+                "可输入 @用户名、链接或 ID，也可以从右侧列表选群。"
             )
             self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
             return
@@ -819,13 +985,13 @@ class DownloadTab(QWidget):
         known_name = self._bound_chat_name or self._lookup_chat_name(resolved)
         if known_name:
             self.selected_chat_info_label.setText(
-                f"📌 当前已选群组：{known_name}   |   底层编号：{resolved}"
+                f"{known_name}    ·    ID {resolved}"
             )
             self.selected_chat_info_label.setStyleSheet(
                 "color: #0284c7; font-size: 12px; font-weight: bold;"
             )
         else:
-            self.selected_chat_info_label.setText(f"📌 当前目标：{resolved}")
+            self.selected_chat_info_label.setText(f"当前目标  {resolved}")
             self.selected_chat_info_label.setStyleSheet("color: #64748b; font-size: 12px;")
 
     def _populate_chat_history(self, config):
@@ -915,6 +1081,7 @@ class DownloadTab(QWidget):
 
     def _load_settings(self):
         self._loading_settings = True
+        settings = {}
         try:
             from ..utils.config import ConfigManager
 
@@ -1032,6 +1199,7 @@ class DownloadTab(QWidget):
         except Exception as e:
             logging.error(f"Error loading settings: {e}", exc_info=True)
         finally:
+            self._bind_group_folder(settings)
             self._loading_settings = False
             self._schedule_completion_check()
 
@@ -1072,7 +1240,8 @@ class DownloadTab(QWidget):
                 {
                     "chat": resolved_chat,
                     "chat_names": saved_names,
-                    "output": self.output_edit.text().strip(),
+                    "group_folders": self._group_folders,
+                    **self._standard_values(),
                     "limit": self.limit_spin.value(),
                     "from_date": (
                         self.from_edit.date().toString("yyyy-MM-dd")
@@ -1088,15 +1257,12 @@ class DownloadTab(QWidget):
                     "subchat": self.subchat_edit.text().strip(),
                     "user": self.user_edit.text().strip(),
                     "debug": self._debug_enabled,
-                    "overwrite": self.overwrite_chk.isChecked(),
-                    "media": self.media_chk.isChecked(),
                     "html": self.html_chk.isChecked(),
                     "pdf": self.pdf_chk.isChecked(),
                     "stt": self._stt_enabled,
                     "comments": self.comments_chk.isChecked(),
                     "comments_limit": self.comments_limit_combo.currentData(),
                     "sort": self.sort_combo.currentData() or "asc",
-                    "split": self.split_combo.currentData() or "",
                     "filter_expanded": bool(self._filter_expanded),
                 }
             )
@@ -1125,6 +1291,14 @@ class DownloadTab(QWidget):
         return get_downloads_dir()
 
     def _browse_download_dir(self):
+        if self.existing_mode.isChecked():
+            current = self.group_dir_edit.text().strip().strip('"') or str(self._current_download_dir())
+            folder = QFileDialog.getExistingDirectory(
+                self, "选择已有群组文件夹（话题目录的上一级）", current
+            )
+            if folder:
+                self.group_dir_edit.setText(os.path.normpath(folder))
+            return
         current = self._current_download_dir()
         if not current.exists():
             current = Path.home()
@@ -1136,9 +1310,16 @@ class DownloadTab(QWidget):
             self._save_settings()
 
     def _open_current_download_dir(self):
-        target = self._current_download_dir()
-        target.mkdir(parents=True, exist_ok=True)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        try:
+            if self.existing_mode.isChecked():
+                target = group_path(self.group_dir_edit.text())
+                check_folder(target)
+            else:
+                target = self._current_download_dir()
+                target.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "无法打开目录", str(exc))
 
     def _browse_output(self):
         default_dir = self._current_download_dir()
@@ -1153,7 +1334,8 @@ class DownloadTab(QWidget):
             self.output_edit.setText(file_path)
 
     def start_download(self):
-        self._save_settings()
+        if not self.start_btn.isEnabled():
+            return
 
         chat = self._resolve_chat_target()
         if not chat:
@@ -1165,6 +1347,20 @@ class DownloadTab(QWidget):
         cmd_args = [chat]
 
         output_path = self.output_edit.text().strip()
+        existing = self.existing_mode.isChecked()
+        if existing:
+            if chat.lower().startswith("folder:") or "," in chat or chat.lower().endswith(".json"):
+                QMessageBox.warning(self, "请选择单个群组", "一个已有目录只能对应一个频道或群组。")
+                return
+            try:
+                output = self._group_output()
+                check_folder(output.parent)
+            except (OSError, ValueError, RuntimeError) as exc:
+                QMessageBox.warning(self, "无法开始补下载", str(exc))
+                return
+            output_path = str(output)
+            cmd_args.extend(["--skip-dir", str(output.parent), "--no-attachments-dir"])
+        self._save_settings()
         if output_path:
             cmd_args.extend(["--output", output_path])
 
@@ -1203,7 +1399,7 @@ class DownloadTab(QWidget):
         if self._debug_enabled:
             cmd_args.append("--debug")
 
-        if self.overwrite_chk.isChecked():
+        if self.overwrite_chk.isChecked() and not existing:
             cmd_args.append("--overwrite")
 
         if self.media_chk.isChecked():
@@ -1225,28 +1421,46 @@ class DownloadTab(QWidget):
                 cmd_args.extend(["--comments-limit", str(c_limit)])
 
         self._set_download_in_progress(True)
-        self.download_started.emit(cmd_args, output_path or str(self._current_download_dir()))
+        worker_dir = Path(output_path).parent if output_path else self._current_download_dir()
+        self.download_started.emit(cmd_args, str(worker_dir))
+
+    def update_run_summary(self, event):
+        for key in self._media_counts:
+            self._media_counts[key] += int(event.get(key) or 0)
+        totals = self._media_counts
+        self.run_summary.show()
+        self.run_summary.setText(
+            f"跳过 {totals['cached_files']:,}   新下载 {totals['downloaded_files']:,}   "
+            f"失败 {totals['failed_files']:,}"
+        )
 
     def stop_download(self):
         self.download_stopped.emit()
 
     def _set_download_in_progress(self, in_progress: bool):
+        self.destination_group.setEnabled(not in_progress)
+        self.settings_widget.setEnabled(not in_progress)
         self.start_btn.setEnabled(not in_progress)
         self.stop_btn.setEnabled(in_progress)
 
         if in_progress:
+            self._media_counts = dict(cached_files=0, downloaded_files=0, failed_files=0)
+            self.run_summary.setVisible(self.existing_mode.isChecked())
+            self.run_summary.setText("正在读取消息并核对本地文件…" if self.existing_mode.isChecked() else "")
             self.bytes_progress_bar.setRange(0, 1000)
             self.bytes_progress_bar.setValue(0)
             self.bytes_progress_bar.setFormat("正在计算媒体总大小...")
             self.progress.setMaximum(0)
             self.progress.setFormat("正在连接并获取消息...")
-            self._start_loading_animation()
         else:
+            if self.existing_mode.isChecked():
+                self.folder_preview.schedule(self.group_dir_edit.text())
+                if not any(self._media_counts.values()):
+                    self.run_summary.hide()
             self._stop_progress_animation()
             self.progress.setMaximum(100)
             self.progress.setValue(100)
             self.progress.setFormat("已结束")
-            self._stop_loading_animation()
 
     def update_bytes_progress(self, downloaded_bytes: int, total_bytes: int):
         """Update the total-size progress bar safely for multi-GB runs."""
@@ -1285,24 +1499,11 @@ class DownloadTab(QWidget):
     def _reset_progress_to_idle(self):
         self.progress.setValue(0)
         self.progress.setFormat("待机")
-        self._reset_progress_style()
-
-    def _reset_progress_style(self):
-        from ..utils.styles import style_progress_bar
-
-        style_progress_bar(self.progress)
-
-    def _start_loading_animation(self):
-        self.loading_label.setText("…")
-        self.loading_label.show()
-
-    def _stop_loading_animation(self):
-        self.loading_label.hide()
-        self.loading_label.setText("")
 
     def save_settings(self, settings: Dict[str, Any]):
         settings["chat"] = self._resolve_chat_target()
-        settings["output"] = self.output_edit.text()
+        settings["group_folders"] = dict(self._group_folders)
+        settings.update(self._standard_values())
         settings["limit"] = self.limit_spin.value()
         settings["from_date"] = (
             self.from_edit.date().toString("yyyy-MM-dd")
@@ -1318,17 +1519,24 @@ class DownloadTab(QWidget):
         settings["subchat"] = self.subchat_edit.text()
         settings["user"] = self.user_edit.text()
         settings["debug"] = self._debug_enabled
-        settings["overwrite"] = self.overwrite_chk.isChecked()
-        settings["media"] = self.media_chk.isChecked()
         settings["html"] = self.html_chk.isChecked()
         settings["pdf"] = self.pdf_chk.isChecked()
         settings["stt"] = self._stt_enabled
         settings["comments"] = self.comments_chk.isChecked()
         settings["comments_limit"] = self.comments_limit_combo.currentData()
         settings["sort"] = self.sort_combo.currentData() or "asc"
-        settings["split"] = self.split_combo.currentData() or ""
 
     def load_settings(self, settings: Dict[str, Any]):
+        self._loading_settings = True
+        try:
+            self.standard_mode.setChecked(True)
+            self._restore_form(settings)
+            self._bind_group_folder(settings)
+        finally:
+            self._loading_settings = False
+            self._schedule_completion_check()
+
+    def _restore_form(self, settings: Dict[str, Any]):
         saved_names = settings.get("chat_names", {}) or {}
         if isinstance(saved_names, dict):
             for cid, title in saved_names.items():

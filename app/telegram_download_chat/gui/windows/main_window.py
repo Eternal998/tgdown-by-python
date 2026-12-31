@@ -130,6 +130,9 @@ class MainWindow(QMainWindow):
 
         # Bottom tab panel: live per-file downloads | logs | generated files
         self.bottom_tabs = QTabWidget()
+        # The file-preview tab has a tall size hint even while hidden. Leave
+        # the full download form visible and let users drag to enlarge it.
+        self.bottom_tabs.setMinimumHeight(144)
 
         self.active_downloads = ActiveDownloadsWidget()
         self.bottom_tabs.addTab(self.active_downloads, "正在下载 (单文件进度)")
@@ -149,7 +152,7 @@ class MainWindow(QMainWindow):
         self.main_splitter.addWidget(self.bottom_tabs)
         self.main_splitter.setStretchFactor(0, 3)
         self.main_splitter.setStretchFactor(1, 2)
-        self.main_splitter.setSizes([520, 230])
+        self.main_splitter.setSizes([570, 175])
         main_layout.addWidget(self.main_splitter, 1)
 
         # Create status bar
@@ -359,7 +362,7 @@ class MainWindow(QMainWindow):
             # Snapshot existing files before download
             scan_dir = Path(output_dir) if output_dir else get_downloads_dir()
             self._files_before_download = set()
-            if scan_dir.exists():
+            if "--no-attachments-dir" not in cmd_args and scan_dir.exists():
                 for ext in ("*.json", "*.txt"):
                     self._files_before_download.update(
                         str(f.absolute()) for f in scan_dir.rglob(ext) if f.is_file()
@@ -372,6 +375,7 @@ class MainWindow(QMainWindow):
             self.worker_thread.status_update.connect(self.status_bar.showMessage)
             self.worker_thread.speed_update.connect(self._on_speed_update)
             self.worker_thread.bytes_progress.connect(self._on_bytes_progress)
+            self.worker_thread.media_summary.connect(self.download_tab.update_run_summary)
             self.worker_thread.active_files_update.connect(self._on_active_files_update)
             self.worker_thread.media_progress.connect(self._on_media_progress)
             self.worker_thread.message_progress.connect(self._on_message_progress)
@@ -387,8 +391,7 @@ class MainWindow(QMainWindow):
             logging.error(f"Error starting download: {e}", exc_info=True)
             self.status_bar.showMessage(f"启动失败: {str(e)}", 5000)
             self._on_speed_update(0.0, active=False)
-            self.download_tab.start_btn.setEnabled(True)
-            self.download_tab.stop_btn.setEnabled(False)
+            self.download_tab._set_download_in_progress(False)
 
     def _on_speed_update(self, speed_mbps: float, active: bool = True):
         """Update the top-right live download speed indicator."""
@@ -677,6 +680,9 @@ class MainWindow(QMainWindow):
 
     def _open_downloads_folder(self):
         """Open the downloads folder in the system file manager."""
+        if self.download_tab.existing_mode.isChecked():
+            self.download_tab._open_current_download_dir()
+            return
         downloads_dir = get_downloads_dir()
         try:
             if sys.platform == "win32":

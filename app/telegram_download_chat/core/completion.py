@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .topics import TopicDirectories
+
 STATUS_FILENAME = ".download_status.json"
 
 # Bounded in-memory cache for parsed export JSON summaries:
@@ -61,19 +63,34 @@ def _is_serialized_media_downloadable(media: Any) -> bool:
     return False
 
 
-def _scan_dir_files(attachments_dir: Path) -> Tuple[Dict[str, int], int]:
+def _scan_dir_files(attachments_dir: Path, *, direct: bool = False) -> Tuple[Dict[str, int], int]:
     """Return ({normalized_rel_path: size}, part_file_count) inside ``attachments_dir``."""
     files: Dict[str, int] = {}
     part_count = 0
     if not attachments_dir.is_dir():
         return files, part_count
 
+    if direct:
+        from .media import MEDIA_CATEGORY_ALIASES
+
+        categories = {name.casefold() for names in MEDIA_CATEGORY_ALIASES.values() for name in names}
+
     try:
         with os.scandir(attachments_dir) as cat_entries:
             for cat_entry in cat_entries:
+                if direct and cat_entry.is_file(follow_symlinks=False):
+                    # Some other clients put files beside the category folders.
+                    if not cat_entry.name.casefold().endswith((".part", ".part.meta")):
+                        try:
+                            files[os.path.normcase(cat_entry.name)] = cat_entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+                    continue
                 if not cat_entry.is_dir(follow_symlinks=False):
                     continue
                 cat_name = cat_entry.name
+                if direct and (cat_name.casefold() not in categories or _is_link(Path(cat_entry.path))):
+                    continue
                 try:
                     with os.scandir(cat_entry.path) as sub_entries:
                         for fe in sub_entries:
@@ -81,7 +98,9 @@ def _scan_dir_files(attachments_dir: Path) -> Tuple[Dict[str, int], int]:
                                 continue
                             fname = fe.name
                             if fname.endswith(".part"):
-                                part_count += 1
+                                # Foreign .part files remain untouched and cannot be resumed here.
+                                if not direct or _has_resume_metadata(Path(fe.path)):
+                                    part_count += 1
                                 continue
                             if fname.endswith(".part.meta"):
                                 continue
@@ -96,6 +115,35 @@ def _scan_dir_files(attachments_dir: Path) -> Tuple[Dict[str, int], int]:
     except OSError:
         pass
     return files, part_count
+
+
+def _is_link(path: Path) -> bool:
+    return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def _add_topic_alias_files(
+    folder: Path, topics: TopicDirectories, referenced: Set[str], disk_files: Dict[str, int],
+) -> None:
+    """Add references from verified siblings without opening any JSON-supplied path."""
+    for alias in topics.aliases_for(folder.name):
+        sibling = folder.parent / alias
+        if os.path.normcase(alias) not in referenced or _is_link(sibling):
+            continue
+        # Partials in read-only siblings do not belong to this download.
+        files, _ = _scan_dir_files(sibling, direct=True)
+        prefix = os.path.normcase(f"../{alias}/")
+        disk_files.update((prefix + path, size) for path, size in files.items())
+
+
+def _has_resume_metadata(part: Path) -> bool:
+    meta = part.with_suffix(".part.meta")
+    try:
+        if _is_link(meta) or meta.stat().st_size > 4096:
+            return False
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and data.get("id") is not None and int(data.get("size") or 0) > 0
+    except (OSError, ValueError, TypeError):
+        return False
 
 
 def _read_status_manifest(chat_dir: Path) -> Optional[Dict[str, Any]]:
@@ -226,16 +274,20 @@ def _summarize_json_file(json_path: Path) -> Dict[str, Any]:
             "media_missing_no_path": 0,
         }
 
+    valid_export = isinstance(data, list) and bool(data)
     if not isinstance(data, list):
         data = []
 
     posts = 0
     comments = 0
     attachment_refs: List[str] = []
+    expected_sizes: Dict[str, int] = {}
+    parent_refs: Dict[str, str] = {}
     media_missing_no_path = 0
 
     for item in data:
         if not isinstance(item, dict):
+            valid_export = False
             continue
         if item.get("comment_of") is not None:
             comments += 1
@@ -244,14 +296,26 @@ def _summarize_json_file(json_path: Path) -> Dict[str, Any]:
 
         att = item.get("attachment_path")
         if isinstance(att, str) and att.strip():
-            attachment_refs.append(os.path.normcase(att.strip().replace("\\", "/")))
+            rel = os.path.normcase(att.strip().replace("\\", "/"))
+            attachment_refs.append(rel)
+            if rel.startswith(".." + os.sep) and rel.count(os.sep) == 2:
+                parent_refs[rel] = str(item.get("id", ""))
+            media = item.get("media")
+            if isinstance(media, dict):
+                doc = media.get("document")
+                size = doc.get("size") if isinstance(doc, dict) else None
+                if isinstance(size, int) and size > 0:
+                    expected_sizes[rel] = size
         elif _is_serialized_media_downloadable(item.get("media")):
             media_missing_no_path += 1
 
     summary = {
+        "valid_export": valid_export,
         "posts": posts,
         "comments": comments,
         "attachment_refs": attachment_refs,
+        "expected_sizes": expected_sizes,
+        "parent_refs": parent_refs,
         "media_missing_no_path": media_missing_no_path,
     }
     if len(_JSON_SUMMARY_CACHE) > 256:
@@ -321,6 +385,50 @@ def _collect_export_folders(chat_dir: Path, output_file: str = "") -> List[Tuple
     return folders
 
 
+def _direct_exports(
+    chat_dir: Path, output_file: str, manifest: Dict[str, Any], requested_split: str,
+) -> Tuple[List[Tuple[Path, List[Path]]], int]:
+    """Only verify files produced by this run, never other clients' exports."""
+    expected = manifest.get("options", {}).get("export_paths", [])
+    folders: Dict[Path, List[Path]] = {}
+    missing = 0
+    output = Path(output_file)
+    stem = output.stem
+    split = manifest.get("effective_split", requested_split)
+    if not isinstance(expected, list) or not expected:
+        # The process may have stopped after writing JSON but before the manifest.
+        # Never infer completion from these files alone.
+        expected = []
+        if split == "topics":
+            with os.scandir(chat_dir) as entries:
+                for entry in entries:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    folder = Path(entry.path)
+                    if not _is_link(folder) and (folder / output.name).is_file():
+                        expected.append(f"{entry.name}/{output.name}")
+        if not expected and (chat_dir / output.name).is_file():
+            split = ""
+            expected = [output.name]
+    for value in expected:
+        rel = Path(str(value))
+        # The manifest is inside a user-selected folder. Keep reads inside it.
+        dated = split in ("month", "year") and re.fullmatch(re.escape(stem) + r"_\d{4}(-\d{2})?", rel.stem)
+        if (
+            rel.anchor or ".." in rel.parts
+            or len(rel.parts) != (2 if split == "topics" else 1)
+            or rel.suffix.lower() != ".json" or (rel.stem != stem and not dated)
+        ):
+            missing += 1
+            continue
+        path = chat_dir / rel
+        if (path.parent != chat_dir and _is_link(path.parent)) or _is_link(path) or not path.is_file():
+            missing += 1
+            continue
+        folders.setdefault(path.parent, []).append(path)
+    return list(folders.items()), missing
+
+
 def inspect_chat_completion(
     base_downloads_dir: Path,
     chat_target: str,
@@ -349,15 +457,32 @@ def inspect_chat_completion(
         }
 
     manifest = _read_status_manifest(chat_dir)
-    export_folders = _collect_export_folders(chat_dir, output_file=output_file)
+    direct = bool(options.get("no_attachments_dir") and output_file)
+    missing_exports = 0
+    if direct:
+        export_folders, missing_exports = _direct_exports(
+            chat_dir, output_file, manifest or {}, str(options.get("split") or "")
+        )
+    else:
+        export_folders = _collect_export_folders(chat_dir, output_file=output_file)
 
     partial_jsonl_count = 0
     try:
-        partial_jsonl_count = sum(1 for _ in chat_dir.glob("*.part.jsonl"))
+        if direct:
+            partial_jsonl_count = int(Path(output_file).with_suffix(".part.jsonl").is_file())
+        else:
+            partial_jsonl_count = sum(1 for _ in chat_dir.glob("*.part.jsonl"))
     except OSError:
         pass
 
     if manifest is None and not export_folders and partial_jsonl_count == 0:
+        if direct:
+            return {
+                "state": "not_started",
+                "headline": "尚无本软件的补下载记录，开始后将核对已有文件",
+                "details": [],
+                "chat_dir": str(chat_dir),
+            }
         # Check if attachments alone exist
         att_files, part_cnt = _scan_dir_files(chat_dir / "attachments")
         if not att_files and part_cnt == 0:
@@ -375,35 +500,61 @@ def inspect_chat_completion(
     part_files_total = 0
     json_files_count = 0
     has_txt = False
-    has_html = False
-    has_pdf = False
+    html_count = 0
+    pdf_count = 0
 
     seen_att_dirs: Set[Path] = set()
+    topic_dirs = None
+    group_index = None
     for folder, jsons in export_folders:
-        att_dir = folder / "attachments"
+        att_dir = folder if direct else folder / "attachments"
         if not att_dir.is_dir():
             att_dir = folder
-        disk_files, part_cnt = _scan_dir_files(att_dir)
+        disk_files, part_cnt = _scan_dir_files(att_dir, direct=direct)
         if att_dir not in seen_att_dirs:
             part_files_total += part_cnt
             seen_att_dirs.add(att_dir)
 
         for jp in jsons:
+            s = _summarize_json_file(jp)
+            if direct and not s.get("valid_export"):
+                missing_exports += 1
+                continue
             json_files_count += 1
             if jp.with_suffix(".txt").is_file():
                 has_txt = True
             if jp.with_suffix(".html").is_file():
-                has_html = True
+                html_count += 1
             if jp.with_suffix(".pdf").is_file():
-                has_pdf = True
+                pdf_count += 1
 
-            s = _summarize_json_file(jp)
             total_posts += s["posts"]
             total_comments += s["comments"]
             media_missing += s["media_missing_no_path"]
+            # Only topic-split direct exports live one level below chat_dir.
+            if direct and folder != chat_dir and folder.parent == chat_dir:
+                referenced = {
+                    ref.split(os.sep, 2)[1] for ref in s["attachment_refs"]
+                    if ref.startswith(".." + os.sep)
+                }
+                if referenced:
+                    if topic_dirs is None:
+                        topic_dirs = TopicDirectories(chat_dir, {})
+                    _add_topic_alias_files(folder, topic_dirs, referenced, disk_files)
+                for ref, mid in s["parent_refs"].items():
+                    if ref in disk_files:
+                        continue
+                    if group_index is None:
+                        from .media import GroupMediaIndex
+
+                        group_index = GroupMediaIndex(chat_dir)
+                    hit = group_index.by_ref.get(ref)
+                    if hit and hit[0] == mid:
+                        disk_files[ref] = hit[1]
             for rel_ref in s["attachment_refs"]:
                 sz = disk_files.get(rel_ref)
-                if sz is not None and sz > 0:
+                expected = s.get("expected_sizes", {}).get(rel_ref) if direct else None
+                if sz is not None and sz > 0 and (expected is None or sz == expected):
                     media_ok += 1
                 else:
                     media_missing += 1
@@ -411,21 +562,34 @@ def inspect_chat_completion(
     # Also check top-level attachments/.part if no json folders were saved yet
     root_att = chat_dir / "attachments"
     root_att_files: Dict[str, int] = {}
-    if root_att not in seen_att_dirs:
+    if not direct and root_att not in seen_att_dirs:
         root_att_files, root_parts = _scan_dir_files(root_att)
         part_files_total += root_parts
-    else:
-        root_att_files, _ = _scan_dir_files(root_att)
 
     issues: List[str] = []
     done_parts: List[str] = []
+    has_html = html_count > 0 and (not direct or html_count == json_files_count)
+    has_pdf = pdf_count > 0 and (not direct or pdf_count == json_files_count)
 
     if manifest and manifest.get("stopped"):
         issues.append("上次手动停止，未运行到最终收尾")
+    if direct and not (manifest or {}).get("options", {}).get("export_paths"):
+        issues.append("本次补下载还没有完整的核验记录")
+    if direct and manifest:
+        saved_id = str(manifest.get("chat_id") or "")
+        if (
+            target.lstrip("-").isdigit() and saved_id.lstrip("-").isdigit()
+            and not _id_variants(target) & _id_variants(saved_id)
+        ):
+            issues.append("该目录的下载记录属于另一个聊天")
+    if missing_exports:
+        issues.append(f"有 {missing_exports} 份消息记录缺失或无法读取")
     if partial_jsonl_count > 0:
         issues.append(f"残留 {partial_jsonl_count} 个未收尾消息缓存 (.part.jsonl)")
     if json_files_count == 0:
-        if root_att_files:
+        if direct:
+            issues.append("尚未完成当前群组和话题的补下载")
+        elif root_att_files:
             issues.append(
                 f"attachments 中已有 {len(root_att_files)} 个文件，但消息记录 (.json/.txt) 尚未收尾写入"
             )
@@ -505,7 +669,9 @@ def inspect_chat_completion(
         if prev_days > 0 and (cur_days == 0 or cur_days > prev_days):
             issues.append("最近天数范围已扩大")
 
-        if (options.get("min_date") or "") != (prev_opts.get("min_date") or "") or (
+        # The CLI derives min_date from last_days. The desktop form retains
+        # the user's explicit date, which is ignored while this preset is on.
+        if (not cur_days and (options.get("min_date") or "") != (prev_opts.get("min_date") or "")) or (
             options.get("max_date") or ""
         ) != (prev_opts.get("max_date") or ""):
             issues.append("日期范围筛选已更改")

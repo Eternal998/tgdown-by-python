@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
+from .media import MEDIA_CATEGORY_ALIASES
 from .reactions import normalize_reactions, total_reaction_count
 
 # ---------------------------------------------------------------------------
@@ -424,6 +425,34 @@ a:hover{text-decoration:underline}
 </html>"""
 
 
+_MEDIA_CATEGORIES = {
+    alias: category for category, names in MEDIA_CATEGORY_ALIASES.items() for alias in names
+}
+
+
+def _is_matched_alias(index: Any, root: Optional[Path], ref: str) -> bool:
+    """Only this download's verified sibling hits may leave the export directory."""
+    if not root or not getattr(index, "in_place", False) or index.roots != [root]:
+        return False
+    matched = index.matched_aliases.get(ref)
+    parts = ref.split("/")
+    if not matched or len(parts) not in (3, 4) or parts[0] != "..":
+        return False
+    if any(part in ("", ".", "..") for part in parts[1:]):
+        return False
+    try:
+        # Reject a file, category or topic replaced by a link after indexing.
+        parent = root.parent.resolve(strict=True)
+        return (
+            root.resolve(strict=True) == parent / root.name
+            and matched == root.parent.joinpath(*parts[1:])
+            and matched.resolve(strict=True) == parent.joinpath(*parts[1:])
+            and matched.is_file()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 class RenderMixin:
     """Mixin that adds HTML and PDF chat export to TelegramChatDownloader."""
 
@@ -721,13 +750,17 @@ class RenderMixin:
             if att_path:
                 # Normalize Windows backslashes to forward slashes
                 att_path = att_path.replace("\\", "/")
-                # Reject paths with traversal segments unconditionally
-                if (
-                    ".." in Path(att_path).parts
-                    or Path(att_path).is_absolute()
-                    or ":" in att_path
-                ):
+                parts_split = att_path.split("/")
+                if att_path.startswith("/") or ":" in att_path:
                     att_path = None
+                elif ".." in parts_split:
+                    index = getattr(self, "_external_media_index", None)
+                    if _is_matched_alias(index, attachments_dir, msg["attachment_path"]):
+                        # ../<category>/file or ../<same-ID topic>/<category>/file
+                        start = 1 if parts_split[1].casefold() in _MEDIA_CATEGORIES else 2
+                        parts_split = parts_split[start:]
+                    else:
+                        att_path = None
                 # Also validate resolved path stays within attachments directory
                 elif attachments_dir:
                     resolved = (attachments_dir / att_path).resolve()
@@ -736,12 +769,9 @@ class RenderMixin:
                     except ValueError:
                         att_path = None
                 if att_path:
-                    parts_split = att_path.split("/")
-                    att_cat = parts_split[0] if parts_split else None
-                    att_filename = Path(att_path).name
-                else:
-                    att_cat = None
-                    att_filename = None
+                    category = parts_split[0] if len(parts_split) > 1 else "documents"
+                    att_cat = _MEDIA_CATEGORIES.get(category.casefold(), category)
+                    att_filename = parts_split[-1]
 
             if att_path and att_cat:
                 if att_cat == "polls" and attachments_dir:
